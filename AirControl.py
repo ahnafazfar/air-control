@@ -184,6 +184,23 @@ class LiquidVideoViewport(QtWidgets.QWidget):
         self._live_blur_pm = None
         self._view_mode = 0  # 0: Camera+Cube, 1: Split, 2: Face Mesh
         self._hud_label = "CAM 0  •  4K STANDBY"
+        self._wink_state = {
+            "mode": "face",
+            "ok": False,
+            "left": 0.0,
+            "right": 0.0,
+            "close": 0.55,
+            "open": 0.35,
+            "candidate": None,
+            "face_detected": False,
+            "hand_detected": False,
+            "hand_model_ok": True,
+            "index_pinch": 0.0,
+            "middle_pinch": 0.0,
+            "pinch_threshold": 0.66,
+            "pinch_candidate": None,
+            "left_drag_active": False,
+        }
         self._toast_text = ""
         self._toast_opacity = 0.0
         self._empty_title = "Camera Standby"
@@ -248,6 +265,42 @@ class LiquidVideoViewport(QtWidgets.QWidget):
         self._update_live_blur()
         self.update()
         self.dock.update()
+
+    def set_wink_status(
+        self,
+        left_blink: float,
+        right_blink: float,
+        blendshapes_ok: bool,
+        close_threshold: float = 0.55,
+        open_threshold: float = 0.35,
+        candidate: str = None,
+        face_detected: bool = False,
+        mode: str = "face",
+        hand_detected: bool = False,
+        hand_model_ok: bool = True,
+        index_pinch: float = 0.0,
+        middle_pinch: float = 0.0,
+        pinch_threshold: float = 0.66,
+        pinch_candidate: str = None,
+        left_drag_active: bool = False,
+    ):
+        self._wink_state = {
+            "mode": mode,
+            "ok": bool(blendshapes_ok),
+            "left": max(0.0, min(1.0, float(left_blink))),
+            "right": max(0.0, min(1.0, float(right_blink))),
+            "close": max(0.05, min(1.0, float(close_threshold))),
+            "open": max(0.0, min(1.0, float(open_threshold))),
+            "candidate": candidate,
+            "face_detected": bool(face_detected),
+            "hand_detected": bool(hand_detected),
+            "hand_model_ok": bool(hand_model_ok),
+            "index_pinch": max(0.0, min(1.0, float(index_pinch))),
+            "middle_pinch": max(0.0, min(1.0, float(middle_pinch))),
+            "pinch_threshold": max(0.05, min(1.0, float(pinch_threshold))),
+            "pinch_candidate": pinch_candidate,
+            "left_drag_active": bool(left_drag_active),
+        }
 
     def set_empty_state(self, title: str, subtitle: str, button_label: str = "Start Camera"):
         self._empty_title = title
@@ -415,6 +468,155 @@ class LiquidVideoViewport(QtWidgets.QWidget):
         painter.setPen(QtGui.QColor(244, 249, 255, 242))
         painter.drawText(hud_rect, QtCore.Qt.AlignCenter, self._hud_label)
 
+        # Floating top-right live Wink / Pinch Meter pill
+        ws = self._wink_state
+        wm_w, wm_h = 204.0, 44.0
+        wm_rect = QtCore.QRectF(inner.right() - wm_w - 14.0, inner.top() + 14.0, wm_w, wm_h)
+        draw_liquid_glass_surface(
+            painter,
+            wm_rect,
+            radius=14.0,
+            palette=DARK_PALETTE,
+            backdrop_pixmap=self._live_blur_pm,
+            backdrop_offset=QtCore.QPoint(0, 0),
+            tint_color=QtGui.QColor(10, 16, 30, 118),
+            border_width=1.0,
+            draw_shadow=False,
+        )
+        wm_font = self.font()
+        wm_font.setPointSize(7)
+        wm_font.setWeight(QtGui.QFont.DemiBold)
+        painter.setFont(wm_font)
+
+        if ws.get("mode") == "hand":
+            if not ws.get("hand_model_ok", True):
+                painter.setPen(QtGui.QColor(255, 179, 64, 240))
+                painter.drawText(wm_rect, QtCore.Qt.AlignCenter, "HAND  •  MODEL MISSING")
+            elif not ws.get("hand_detected"):
+                painter.setPen(QtGui.QColor(210, 224, 245, 190))
+                painter.drawText(wm_rect, QtCore.Qt.AlignCenter, "PINCH  •  NO HAND")
+            else:
+                thresh = ws["pinch_threshold"]
+                i_val = ws["index_pinch"]
+                m_val = ws["middle_pinch"]
+                dragging = ws.get("left_drag_active", False)
+                rows = (
+                    ("I", i_val, m_val, wm_rect.top() + 13.0),
+                    ("M", m_val, i_val, wm_rect.top() + 30.0),
+                )
+                bar_x = wm_rect.left() + 26.0
+                bar_w = 122.0
+                bar_h = 7.0
+                for label, val, other, cy in rows:
+                    is_hold = dragging and label == "I"
+                    pinched = val >= thresh
+                    both_pinched = pinched and (other >= thresh) and not dragging
+                    if is_hold or (pinched and not both_pinched and not dragging):
+                        bar_col = QtGui.QColor(48, 209, 88, 245)  # green = click / holding!
+                    elif both_pinched:
+                        bar_col = QtGui.QColor(255, 179, 64, 240)  # amber = fist ignored
+                    else:
+                        bar_col = QtGui.QColor(90, 200, 250, 225) if label == "I" else QtGui.QColor(180, 145, 255, 225)
+
+                    painter.setPen(QtGui.QColor(244, 249, 255, 235))
+                    painter.drawText(
+                        QtCore.QRectF(wm_rect.left() + 8.0, cy - 7.0, 16.0, 14.0),
+                        QtCore.Qt.AlignCenter,
+                        label,
+                    )
+                    track = QtCore.QRectF(bar_x, cy - bar_h / 2.0, bar_w, bar_h)
+                    painter.setPen(QtCore.Qt.NoPen)
+                    painter.setBrush(QtGui.QColor(255, 255, 255, 38))
+                    painter.drawRoundedRect(track, 3.5, 3.5)
+
+                    fill_w = max(0.0, min(bar_w, bar_w * val))
+                    if fill_w > 0.5:
+                        painter.setBrush(bar_col)
+                        painter.drawRoundedRect(
+                            QtCore.QRectF(bar_x, cy - bar_h / 2.0, fill_w, bar_h), 3.5, 3.5
+                        )
+                    tx = bar_x + bar_w * thresh
+                    painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 225), 1.5))
+                    painter.drawLine(
+                        QtCore.QPointF(tx, cy - bar_h / 2.0 - 2.0),
+                        QtCore.QPointF(tx, cy + bar_h / 2.0 + 2.0),
+                    )
+                    val_text = "HOLD" if is_hold else f"{val:.2f}"
+                    painter.setPen(bar_col if (is_hold or pinched) else QtGui.QColor(228, 238, 252, 225))
+                    painter.drawText(
+                        QtCore.QRectF(bar_x + bar_w + 6.0, cy - 7.0, 42.0, 14.0),
+                        QtCore.Qt.AlignVCenter | QtCore.Qt.AlignRight,
+                        val_text,
+                    )
+        elif not ws["face_detected"]:
+            painter.setPen(QtGui.QColor(210, 224, 245, 190))
+            painter.drawText(wm_rect, QtCore.Qt.AlignCenter, "WINK  •  NO FACE")
+        elif not ws["ok"]:
+            painter.setPen(QtGui.QColor(255, 179, 64, 240))
+            painter.drawText(wm_rect, QtCore.Qt.AlignCenter, "WINK  •  NO BLENDSHAPES")
+        else:
+            close_t = ws["close"]
+            open_t = ws["open"]
+            l_val = ws["left"]
+            r_val = ws["right"]
+            rows = (
+                ("L", l_val, r_val, wm_rect.top() + 13.0),
+                ("R", r_val, l_val, wm_rect.top() + 30.0),
+            )
+            bar_x = wm_rect.left() + 26.0
+            bar_w = 122.0
+            bar_h = 7.0
+            for label, val, other, cy in rows:
+                valid_wink = (val >= close_t) and (other <= open_t)
+                blocked_by_other = (val >= close_t) and (other > open_t)
+
+                if valid_wink:
+                    bar_col = QtGui.QColor(48, 209, 88, 240)  # mint/green = valid wink!
+                elif blocked_by_other:
+                    bar_col = QtGui.QColor(255, 179, 64, 240)  # amber = other eye squinting too much
+                else:
+                    bar_col = QtGui.QColor(90, 200, 250, 225)  # cyan = open / below threshold
+
+                painter.setPen(QtGui.QColor(244, 249, 255, 235))
+                painter.drawText(
+                    QtCore.QRectF(wm_rect.left() + 8.0, cy - 7.0, 16.0, 14.0),
+                    QtCore.Qt.AlignCenter,
+                    label,
+                )
+
+                track = QtCore.QRectF(bar_x, cy - bar_h / 2.0, bar_w, bar_h)
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(QtGui.QColor(255, 255, 255, 38))
+                painter.drawRoundedRect(track, 3.5, 3.5)
+
+                fill_w = max(0.0, min(bar_w, bar_w * val))
+                if fill_w > 0.5:
+                    painter.setBrush(bar_col)
+                    painter.drawRoundedRect(
+                        QtCore.QRectF(bar_x, cy - bar_h / 2.0, fill_w, bar_h), 3.5, 3.5
+                    )
+
+                # Tick marks: thin line = other-eye open limit, bright line = close threshold
+                open_x = bar_x + bar_w * open_t
+                close_x = bar_x + bar_w * close_t
+                painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 110), 1.0))
+                painter.drawLine(
+                    QtCore.QPointF(open_x, cy - bar_h / 2.0 - 1.5),
+                    QtCore.QPointF(open_x, cy + bar_h / 2.0 + 1.5),
+                )
+                painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 225), 1.5))
+                painter.drawLine(
+                    QtCore.QPointF(close_x, cy - bar_h / 2.0 - 2.0),
+                    QtCore.QPointF(close_x, cy + bar_h / 2.0 + 2.0),
+                )
+
+                painter.setPen(bar_col if (valid_wink or blocked_by_other) else QtGui.QColor(228, 238, 252, 225))
+                painter.drawText(
+                    QtCore.QRectF(bar_x + bar_w + 6.0, cy - 7.0, 42.0, 14.0),
+                    QtCore.Qt.AlignVCenter | QtCore.Qt.AlignRight,
+                    f"{val:.2f}",
+                )
+
         # Floating top-center Dynamic Toast Pill
         if self._toast_opacity > 0.02 and self._toast_text:
             painter.save()
@@ -565,6 +767,8 @@ class AirControlWindow(QtWidgets.QWidget):
         self.engine.frame_ready.connect(self._on_frame_ready)
         self.engine.status_changed.connect(self._on_status_changed)
         self.engine.failsafe_triggered.connect(self._on_failsafe_triggered)
+        self.engine.blink_clicked.connect(self._on_blink_clicked)
+        self.engine.pinch_clicked.connect(self._on_pinch_clicked)
 
         self.cursor_overlay = LiquidGlassCursorOverlay(radius=44)
 
@@ -823,8 +1027,16 @@ class AirControlWindow(QtWidgets.QWidget):
         tc_lay.setContentsMargins(14, 11, 14, 12)
         tc_lay.setSpacing(9)
 
+        tel_header_row = QtWidgets.QHBoxLayout()
+        tel_header_row.setSpacing(8)
         self.lbl_tel_header = self._make_section_label("LIVE TELEMETRY")
-        tc_lay.addWidget(self.lbl_tel_header)
+        tel_header_row.addWidget(self.lbl_tel_header)
+        tel_header_row.addStretch(1)
+        self.mode_segment = LiquidGlassSegmentedControl(["Face", "Hand"])
+        self.mode_segment.setFixedSize(136, 30)
+        self.mode_segment.currentIndexChanged.connect(self._on_control_mode_changed)
+        tel_header_row.addWidget(self.mode_segment)
+        tc_lay.addLayout(tel_header_row)
 
         tiles_row = QtWidgets.QHBoxLayout()
         tiles_row.setSpacing(8)
@@ -1113,6 +1325,32 @@ class AirControlWindow(QtWidgets.QWidget):
         self.mouse_btn.setChecked(False)
         self.viewport.show_toast("Corner Failsafe — Mouse Control Paused", 2400)
 
+    def _on_blink_clicked(self, button: str):
+        label = "Left Click" if button == "left" else "Right Click"
+        self.viewport.show_toast(f"{label} (Wink)", 900)
+
+    def _on_pinch_clicked(self, event: str):
+        if event == "left_down":
+            self.viewport.show_toast("Left Hold (Pinch to Drag)", 900)
+        elif event == "left_up":
+            self.viewport.show_toast("Released", 600)
+        elif event == "right":
+            self.viewport.show_toast("Right Click (Pinch)", 900)
+
+    def _on_control_mode_changed(self, idx: int):
+        mode = "hand" if idx == 1 else "face"
+        self.engine.set_control_mode(mode)
+        if mode == "hand":
+            self.tile_yaw._title = "Hand X"
+            self.tile_pitch._title = "Hand Y"
+            self.viewport.show_toast("Hand Mode • Thumb+Index Left, Thumb+Middle Right", 2200)
+        else:
+            self.tile_yaw._title = "Yaw"
+            self.tile_pitch._title = "Pitch"
+            self.viewport.show_toast("Face Mode • Left/Right Wink to Click", 1800)
+        self.tile_yaw.update()
+        self.tile_pitch.update()
+
     def _calibrate_center(self):
         off_y, off_p = self.engine.calibrate()
         self.viewport.show_toast(f"Calibrated Center ({off_y:+.1f}°, {off_p:+.1f}°)", 1900)
@@ -1177,6 +1415,9 @@ class AirControlWindow(QtWidgets.QWidget):
             self.status_badge.set_status("Live • Searching", "cyan")
             self.track_btn.setText("Pause")
             self.track_btn.set_icon_name("pause")
+        elif state == "hand_error":
+            self.status_badge.set_status("Hand Model Error", "coral")
+            self.viewport.show_toast(message, 2800)
         elif state == "error":
             self.status_badge.set_status("Camera Error", "coral")
             self.track_btn.setText("Start")
@@ -1190,15 +1431,65 @@ class AirControlWindow(QtWidgets.QWidget):
         cam_idx = tel.get("camera_index", 0)
         fw = tel.get("frame_w", 0)
         fh = tel.get("frame_h", 0)
+        mode = tel.get("mode", "face")
         face_ok = tel.get("face_detected", False)
+        hand_ok = tel.get("hand_detected", False)
         mouse_on = self.mouse_btn.isChecked()
 
-        mode_tag = "MOUSE ACTIVE" if mouse_on else "TRACKING"
+        mode_tag = "MOUSE ACTIVE" if mouse_on else ("HAND" if mode == "hand" else "TRACKING")
         res_tag = f"{fw}×{fh}" if fw > 0 else "LIVE"
         hud = f"CAM {cam_idx}  •  {res_tag}  •  {fps:.0f} FPS  •  {mode_tag}"
+        self.viewport.set_wink_status(
+            left_blink=tel.get("left_blink", 0.0),
+            right_blink=tel.get("right_blink", 0.0),
+            blendshapes_ok=tel.get("blendshapes_ok", False),
+            close_threshold=tel.get("wink_close", 0.55),
+            open_threshold=tel.get("wink_open", 0.35),
+            candidate=tel.get("wink_candidate"),
+            face_detected=face_ok,
+            mode=mode,
+            hand_detected=hand_ok,
+            hand_model_ok=tel.get("hand_model_ok", True),
+            index_pinch=tel.get("index_pinch_score", 0.0),
+            middle_pinch=tel.get("middle_pinch_score", 0.0),
+            pinch_threshold=tel.get("pinch_threshold_score", 0.66),
+            pinch_candidate=tel.get("pinch_candidate"),
+            left_drag_active=tel.get("left_drag_active", False),
+        )
         self.viewport.set_frames(cam_rgb, mesh_rgb, hud)
 
-        if face_ok:
+        if mode == "hand":
+            if hand_ok:
+                badge_col = "mint" if mouse_on else "blue"
+                self.status_badge.set_status(f"Hand Locked • {fps:.0f} FPS", badge_col)
+                self.tile_yaw.set_value(f"{tel['norm_x'] * 100:.0f}%")
+                self.tile_pitch.set_value(f"{tel['norm_y'] * 100:.0f}%")
+                self.tile_pos.set_value(f"{tel['screen_x']}, {tel['screen_y']}")
+                self.minimap.update_gaze(
+                    tel["norm_x"],
+                    tel["norm_y"],
+                    True,
+                    screen_x=tel["screen_x"],
+                    screen_y=tel["screen_y"],
+                    monitor_w=tel["monitor_w"],
+                    monitor_h=tel["monitor_h"],
+                    yaw=tel["yaw"],
+                    pitch=tel["pitch"],
+                )
+            else:
+                self.status_badge.set_status(f"Searching Hand • {fps:.0f} FPS", "amber")
+                self.minimap.update_gaze(
+                    0.5,
+                    0.5,
+                    False,
+                    screen_x=tel["screen_x"],
+                    screen_y=tel["screen_y"],
+                    monitor_w=tel["monitor_w"],
+                    monitor_h=tel["monitor_h"],
+                    yaw=0.0,
+                    pitch=0.0,
+                )
+        elif face_ok:
             badge_col = "mint" if mouse_on else "blue"
             self.status_badge.set_status(f"Face Locked • {fps:.0f} FPS", badge_col)
             self.tile_yaw.set_value(f"{tel['yaw']:+.1f}°")
