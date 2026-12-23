@@ -3,6 +3,12 @@ import ctypes.wintypes
 import math
 import sys
 
+# Pre-import onnxruntime BEFORE PyQt5 on Windows to avoid MSVC C++ runtime DLL conflict
+try:
+    import onnxruntime as _ort  # noqa: F401
+except Exception:
+    pass
+
 import cv2
 import keyboard
 import numpy as np
@@ -12,13 +18,12 @@ from liquid_glass import (
     DARK_PALETTE,
     LIGHT_PALETTE,
     GazeMiniMapWidget,
-    LiquidGlassButton,
     LiquidGlassCursorOverlay,
-    LiquidGlassPanel,
-    LiquidGlassSegmentedControl,
-    LiquidGlassSlider,
-    LiquidGlassToggle,
-    draw_liquid_glass_surface,
+    M3Button,
+    M3SegmentedButton,
+    M3Slider,
+    M3SurfaceCard,
+    M3Switch,
     enable_win11_liquid_glass,
 )
 from tracker_engine import (
@@ -27,8 +32,10 @@ from tracker_engine import (
     HeadTrackerEngine,
     probe_cameras,
 )
+from tracking_backends import DEFAULT_BACKEND_ID, TRACKING_BACKENDS, get_preferred_ort_providers
+from voice_control import VOICE_COMMAND_GROUPS, VOICE_COMMANDS_HINT, VoiceCommandEngine
 
-# Win32 native frameless constants (keeps WS_EX_LAYERED=False for real Windows 11 DWM Acrylic)
+# Win32 native borderless constants (keeps WS_EX_LAYERED=False for real Windows 11 DWM Acrylic)
 WM_GETMINMAXINFO = 0x0024
 WM_NCCALCSIZE = 0x0083
 WM_NCHITTEST = 0x0084
@@ -67,113 +74,101 @@ def _numpy_rgb_to_pixmap(rgb: np.ndarray) -> QtGui.QPixmap:
     return QtGui.QPixmap.fromImage(qimg)
 
 
-class StatusBadgePill(QtWidgets.QWidget):
-    """Floating Liquid Glass status badge with glowing indicator dot."""
+class M3StatusChip(QtWidgets.QWidget):
+    """Material 3 Elevated Filter Chip showing live lock state & FPS with leading checkmark/dot."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._text = "Ready"
-        self._color_key = "cyan"
+        self._state = "cyan"
         self.setFixedHeight(32)
-        self.setMinimumWidth(148)
+        self.setMinimumWidth(156)
 
-    def set_status(self, text: str, color_key: str = "cyan"):
+    def set_status(self, text: str, state: str = "cyan"):
         self._text = text
-        self._color_key = color_key
+        self._state = state
         fm = QtGui.QFontMetrics(self.font())
-        self.setMinimumWidth(max(132, fm.horizontalAdvance(text) + 46))
+        self.setMinimumWidth(max(146, fm.horizontalAdvance(text) + 46))
         self.update()
 
     def paintEvent(self, event):
         win = self.window()
-        palette = win.get_liquid_palette() if (win and hasattr(win, "get_liquid_palette")) else DARK_PALETTE
+        p = win.get_m3_palette() if (win and hasattr(win, "get_m3_palette")) else DARK_PALETTE
 
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
 
         rect = QtCore.QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
-        draw_liquid_glass_surface(
-            painter,
-            rect,
-            radius=rect.height() / 2.0,
-            palette=palette,
-            border_width=1.1,
-            draw_shadow=False,
-        )
+        r = rect.height() / 2.0
 
-        dot_map = {
-            "mint": palette.accent_mint,
-            "blue": palette.accent_blue,
-            "cyan": palette.accent_cyan,
-            "amber": palette.accent_amber,
-            "coral": palette.accent_coral,
-        }
-        dot_col = dot_map.get(self._color_key, palette.accent_cyan)
+        # Subtle M3 elevation shadow
+        sh = QtGui.QColor(0, 0, 0, 52 if p.is_dark else 20)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(sh)
+        painter.drawRoundedRect(rect.translated(0, 1.0), r, r)
 
+        painter.setBrush(p.secondary_container)
+        painter.drawRoundedRect(rect, r, r)
+
+        fg = p.on_secondary_container
         cx = rect.left() + 16.0
         cy = rect.center().y()
-        glow = QtGui.QColor(dot_col)
-        glow.setAlpha(95)
-        painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(glow)
-        painter.drawEllipse(QtCore.QPointF(cx, cy), 6.5, 6.5)
-        painter.setBrush(dot_col)
-        painter.drawEllipse(QtCore.QPointF(cx, cy), 3.8, 3.8)
+
+        if self._state in ("mint", "blue"):
+            # Crisp M3 checkmark matching Figma Filter Chip
+            painter.setPen(QtGui.QPen(fg, 1.8, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+            painter.drawLine(QtCore.QPointF(cx - 4.5, cy + 0.4), QtCore.QPointF(cx - 1.2, cy + 3.6))
+            painter.drawLine(QtCore.QPointF(cx - 1.2, cy + 3.6), QtCore.QPointF(cx + 5.0, cy - 3.6))
+        else:
+            dot_col = p.accent_amber if self._state == "amber" else (p.accent_coral if self._state == "coral" else p.accent_cyan)
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(dot_col)
+            painter.drawEllipse(QtCore.QPointF(cx, cy), 4.0, 4.0)
 
         font = self.font()
         font.setPointSize(9)
         font.setWeight(QtGui.QFont.DemiBold)
         painter.setFont(font)
-        painter.setPen(palette.text_primary)
-        text_rect = QtCore.QRectF(cx + 12.0, rect.y(), rect.width() - 34.0, rect.height())
-        painter.drawText(text_rect, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, self._text)
+        painter.setPen(fg)
+        painter.drawText(
+            QtCore.QRectF(cx + 12.0, rect.top(), rect.width() - 34.0, rect.height()),
+            QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
+            self._text,
+        )
 
 
 class BrandMarkWidget(QtWidgets.QWidget):
-    """Luminous iOS 26 glass emblem for Air Control."""
+    """Air Control gradient squircle emblem matching the Figma M3 Top App Bar."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(34, 34)
+        self.setFixedSize(36, 36)
 
     def paintEvent(self, event):
-        win = self.window()
-        palette = win.get_liquid_palette() if (win and hasattr(win, "get_liquid_palette")) else DARK_PALETTE
-
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
 
-        rect = QtCore.QRectF(1.5, 1.5, self.width() - 3.0, self.height() - 3.0)
+        rect = QtCore.QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
         grad = QtGui.QLinearGradient(rect.topLeft(), rect.bottomRight())
-        grad.setColorAt(0.0, palette.accent_cyan)
-        grad.setColorAt(0.55, palette.accent_blue)
-        grad.setColorAt(1.0, palette.accent_violet)
+        grad.setColorAt(0.0, QtGui.QColor("#38BDF8"))
+        grad.setColorAt(0.55, QtGui.QColor("#0A84FF"))
+        grad.setColorAt(1.0, QtGui.QColor("#6366F1"))
 
-        painter.setBrush(grad)
-        painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 215), 1.2))
-        painter.drawRoundedRect(rect, 10.0, 10.0)
-
-        gloss = QtGui.QLinearGradient(rect.topLeft(), QtCore.QPointF(rect.left(), rect.center().y()))
-        gloss.setColorAt(0.0, QtGui.QColor(255, 255, 255, 120))
-        gloss.setColorAt(1.0, QtGui.QColor(255, 255, 255, 0))
         painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(gloss)
-        painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -rect.height() * 0.48), 8.5, 8.5)
+        painter.setBrush(grad)
+        painter.drawRoundedRect(rect, 11.0, 11.0)
 
         c = rect.center()
         painter.setBrush(QtCore.Qt.NoBrush)
-        painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 240), 1.8))
-        painter.drawEllipse(c, 7.5, 7.5)
-        painter.setBrush(QtGui.QColor(255, 255, 255, 250))
+        painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 245), 2.1))
+        painter.drawEllipse(c, 8.0, 8.0)
+        painter.setBrush(QtGui.QColor(255, 255, 255, 255))
         painter.setPen(QtCore.Qt.NoPen)
-        painter.drawEllipse(c, 2.6, 2.6)
+        painter.drawEllipse(c, 2.8, 2.8)
 
 
-class LiquidVideoViewport(QtWidgets.QWidget):
-    """
-    Translucent glass-framed viewport with real-time OpenCV frosted refraction behind
-    the floating control dock and live HUD pills.
-    """
+class M3SpatialViewport(QtWidgets.QWidget):
+    """4K Spatial Camera Viewport with floating HUD pills, live Wink/Pinch Meter, and M3 Floating Control Toolbar."""
 
     retry_clicked = QtCore.pyqtSignal()
 
@@ -181,8 +176,7 @@ class LiquidVideoViewport(QtWidgets.QWidget):
         super().__init__(parent)
         self._cam_frame = None
         self._mesh_frame = None
-        self._live_blur_pm = None
-        self._view_mode = 0  # 0: Camera+Cube, 1: Split, 2: Face Mesh
+        self._view_mode = 0
         self._hud_label = "CAM 0  •  4K STANDBY"
         self._wink_state = {
             "mode": "face",
@@ -203,8 +197,17 @@ class LiquidVideoViewport(QtWidgets.QWidget):
         }
         self._toast_text = ""
         self._toast_opacity = 0.0
+        self._voice_active = False
+        self._voice_level = 0.0
+        self._voice_last_cmd = ""
+        self._voice_last_action = ""
+        self._voice_menu_open = False
+        self._voice_pill_hover = False
+        self._voice_pill_rect = QtCore.QRectF()
+        self._voice_menu_rect = QtCore.QRectF()
+        self.setMouseTracking(True)
         self._empty_title = "Camera Standby"
-        self._empty_subtitle = "Start Air Control to activate 4K spatial head tracking."
+        self._empty_subtitle = "Start Air Control to activate 4K spatial Face & Hand tracking."
         self._show_empty = True
 
         self._toast_timer = QtCore.QTimer(self)
@@ -212,31 +215,26 @@ class LiquidVideoViewport(QtWidgets.QWidget):
         self._toast_timer.timeout.connect(self._fade_out_toast)
 
         self._toast_anim = QtCore.QVariantAnimation(self)
-        self._toast_anim.setDuration(260)
+        self._toast_anim.setDuration(240)
         self._toast_anim.valueChanged.connect(self._on_toast_anim)
 
-        # Floating bottom dock refracts the live blurred video underneath
-        self.dock = LiquidGlassPanel(radius=24.0, draw_shadow=True, parent=self)
+        # Floating bottom M3 Expressive Control Toolbar
+        self.dock = M3SurfaceCard(radius=28.0, tone="high", elevated=True, parent=self)
         self.dock_layout = QtWidgets.QHBoxLayout(self.dock)
-        self.dock_layout.setContentsMargins(10, 8, 10, 8)
-        self.dock_layout.setSpacing(8)
+        self.dock_layout.setContentsMargins(12, 8, 12, 8)
+        self.dock_layout.setSpacing(10)
 
-        self.retry_btn = LiquidGlassButton("Start Camera", icon_name="play", accent="blue", radius=20.0, parent=self)
-        self.retry_btn.setFixedSize(164, 42)
+        self.retry_btn = M3Button("Start Camera", variant="filled", icon_name="play", parent=self)
+        self.retry_btn.setFixedSize(164, 40)
         self.retry_btn.clicked.connect(self.retry_clicked.emit)
 
-        self.setMinimumSize(580, 440)
-
-    def get_live_video_blur(self):
-        win = self.window()
-        palette = win.get_liquid_palette() if (win and hasattr(win, "get_liquid_palette")) else DARK_PALETTE
-        return palette, self._live_blur_pm
+        self.setMinimumSize(600, 460)
 
     def _on_toast_anim(self, val):
         self._toast_opacity = float(val)
         self.update()
 
-    def show_toast(self, message: str, duration_ms: int = 2100):
+    def show_toast(self, message: str, duration_ms: int = 2000):
         self._toast_text = message
         self._toast_anim.stop()
         self._toast_anim.setStartValue(self._toast_opacity)
@@ -252,9 +250,60 @@ class LiquidVideoViewport(QtWidgets.QWidget):
 
     def set_view_mode(self, mode: int):
         self._view_mode = mode
-        self._update_live_blur()
         self.update()
-        self.dock.update()
+
+    def set_voice_state(self, active: bool, level: float = None, last_cmd: str = None, last_action: str = None):
+        self._voice_active = bool(active)
+        if level is not None:
+            self._voice_level = max(0.0, min(1.0, float(level)))
+        if last_cmd is not None:
+            self._voice_last_cmd = str(last_cmd)
+        if last_action is not None:
+            self._voice_last_action = str(last_action)
+        if not active:
+            self._voice_level = 0.0
+            self._voice_last_cmd = ""
+            self._voice_last_action = ""
+        self.update()
+
+    def set_voice_menu_open(self, opened: bool):
+        self._voice_menu_open = bool(opened)
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        in_pill = self._voice_pill_rect.contains(event.pos())
+        if in_pill != self._voice_pill_hover:
+            self._voice_pill_hover = in_pill
+            self.setCursor(QtCore.Qt.PointingHandCursor if in_pill else QtCore.Qt.ArrowCursor)
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if self._voice_pill_hover:
+            self._voice_pill_hover = False
+            self.setCursor(QtCore.Qt.ArrowCursor)
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        pos = event.pos()
+        if event.button() == QtCore.Qt.RightButton:
+            self._voice_menu_open = not self._voice_menu_open
+            self.update()
+            event.accept()
+            return
+        if event.button() == QtCore.Qt.LeftButton:
+            if self._voice_pill_rect.contains(pos):
+                self._voice_menu_open = not self._voice_menu_open
+                self.update()
+                event.accept()
+                return
+            if self._voice_menu_open and not self._voice_menu_rect.contains(pos):
+                self._voice_menu_open = False
+                self.update()
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
     def set_frames(self, cam_rgb: np.ndarray, mesh_rgb: np.ndarray, hud_text: str):
         self._cam_frame = cam_rgb
@@ -262,9 +311,7 @@ class LiquidVideoViewport(QtWidgets.QWidget):
         self._hud_label = hud_text
         self._show_empty = False
         self.retry_btn.hide()
-        self._update_live_blur()
         self.update()
-        self.dock.update()
 
     def set_wink_status(
         self,
@@ -308,31 +355,28 @@ class LiquidVideoViewport(QtWidgets.QWidget):
         self._show_empty = True
         self._cam_frame = None
         self._mesh_frame = None
-        self._live_blur_pm = None
         self.retry_btn.setText(button_label)
         self.retry_btn.show()
         self._position_overlays()
         self.update()
-        self.dock.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._position_overlays()
-        self._update_live_blur()
 
     def _position_overlays(self):
         self.dock.adjustSize()
-        dock_w = min(self.width() - 36, max(510, self.dock.sizeHint().width() + 10))
-        dock_h = 58
+        dock_w = min(self.width() - 36, max(542, self.dock.sizeHint().width() + 8))
+        dock_h = 56
         self.dock.setGeometry(
             (self.width() - dock_w) // 2,
-            self.height() - dock_h - 18,
+            self.height() - dock_h - 20,
             dock_w,
             dock_h,
         )
         self.retry_btn.move(
             (self.width() - self.retry_btn.width()) // 2,
-            (self.height() // 2) + 26,
+            (self.height() // 2) + 24,
         )
 
     def _compose_display_frame(self) -> np.ndarray:
@@ -346,143 +390,99 @@ class LiquidVideoViewport(QtWidgets.QWidget):
             return self._cam_frame
         h, w, _ = self._cam_frame.shape
         mesh_resized = cv2.resize(self._mesh_frame, (w, h))
-        divider = np.full((h, 4, 3), (90, 195, 250), dtype=np.uint8)
+        divider = np.full((h, 3, 3), (176, 198, 255), dtype=np.uint8)
         return np.hstack([self._cam_frame, divider, mesh_resized])
-
-    def _update_live_blur(self):
-        """Create a fast blurred video layer matching viewport size so the floating dock truly refracts live video."""
-        frame = self._compose_display_frame()
-        if frame is None or self.width() < 20 or self.height() < 20:
-            self._live_blur_pm = None
-            return
-        # Fast tiny blur then smooth upscale to widget bounds (<1ms even for 4K)
-        tiny = cv2.resize(frame, (128, 72), interpolation=cv2.INTER_AREA)
-        blurred = cv2.GaussianBlur(tiny, (0, 0), sigmaX=7.5, sigmaY=7.5)
-        pm = _numpy_rgb_to_pixmap(blurred)
-        self._live_blur_pm = pm.scaled(
-            self.width(), self.height(), QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation
-        )
 
     def paintEvent(self, event):
         win = self.window()
-        palette = win.get_liquid_palette() if (win and hasattr(win, "get_liquid_palette")) else DARK_PALETTE
+        p = win.get_m3_palette() if (win and hasattr(win, "get_m3_palette")) else DARK_PALETTE
 
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
         painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
 
-        outer = QtCore.QRectF(self.rect()).adjusted(2.5, 2.5, -2.5, -2.5)
+        rect = QtCore.QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
         radius = 24.0
-
-        draw_liquid_glass_surface(
-            painter,
-            outer,
-            radius=radius,
-            palette=palette,
-            draw_shadow=True,
-        )
-
-        inner = outer.adjusted(6.0, 6.0, -6.0, -6.0)
-        inner_r = 19.0
         clip_path = QtGui.QPainterPath()
-        clip_path.addRoundedRect(inner, inner_r, inner_r)
+        clip_path.addRoundedRect(rect, radius, radius)
 
         painter.save()
         painter.setClipPath(clip_path)
 
-        # Translucent dark glass well so live desktop blur still softly breathes through when standby/letterboxed
-        bg_grad = QtGui.QLinearGradient(inner.topLeft(), inner.bottomRight())
-        bg_grad.setColorAt(0.0, QtGui.QColor(8, 13, 25, 165))
-        bg_grad.setColorAt(1.0, QtGui.QColor(14, 21, 38, 180))
-        painter.fillRect(inner, bg_grad)
+        # Deep spatial navy backing matching Figma 4K Spatial Viewport
+        bg_grad = QtGui.QRadialGradient(
+            QtCore.QPointF(rect.center().x(), rect.center().y() - rect.height() * 0.04),
+            max(rect.width(), rect.height()) * 0.62,
+        )
+        bg_grad.setColorAt(0.0, QtGui.QColor(34, 58, 102))
+        bg_grad.setColorAt(0.58, QtGui.QColor(18, 30, 56))
+        bg_grad.setColorAt(1.0, QtGui.QColor(11, 17, 32))
+        painter.fillRect(rect, bg_grad)
 
         frame_rgb = self._compose_display_frame()
         if frame_rgb is not None and not self._show_empty:
             pm = _numpy_rgb_to_pixmap(frame_rgb)
             scaled = pm.scaled(
-                int(inner.width()),
-                int(inner.height()),
+                int(rect.width()),
+                int(rect.height()),
                 QtCore.Qt.KeepAspectRatioByExpanding if self._view_mode != 1 else QtCore.Qt.KeepAspectRatio,
                 QtCore.Qt.SmoothTransformation,
             )
-            px = inner.center().x() - scaled.width() / 2.0
-            py = inner.center().y() - scaled.height() / 2.0
+            px = rect.center().x() - scaled.width() / 2.0
+            py = rect.center().y() - scaled.height() / 2.0
             painter.drawPixmap(int(px), int(py), scaled)
-
-            vig = QtGui.QLinearGradient(
-                QtCore.QPointF(inner.left(), inner.bottom() - 120),
-                QtCore.QPointF(inner.left(), inner.bottom()),
-            )
-            vig.setColorAt(0.0, QtGui.QColor(6, 10, 20, 0))
-            vig.setColorAt(1.0, QtGui.QColor(6, 10, 20, 140))
-            painter.fillRect(
-                QtCore.QRectF(inner.left(), inner.bottom() - 120, inner.width(), 120), vig
-            )
         else:
-            c = QtCore.QPointF(inner.center().x(), inner.center().y() - 34)
-            for rr, alpha in ((110, 24), (74, 36), (42, 54)):
-                painter.setPen(QtGui.QPen(QtGui.QColor(135, 215, 255, alpha), 1.2))
+            c = QtCore.QPointF(rect.center().x(), rect.center().y() - 34)
+            for rr, alpha in ((110, 22), (74, 34), (40, 54)):
+                painter.setPen(QtGui.QPen(QtGui.QColor(176, 198, 255, alpha), 1.2))
                 painter.setBrush(QtCore.Qt.NoBrush)
                 painter.drawEllipse(c, rr, rr)
 
-            title_font = self.font()
-            title_font.setPointSize(14)
-            title_font.setWeight(QtGui.QFont.DemiBold)
-            painter.setFont(title_font)
-            painter.setPen(QtGui.QColor(246, 250, 255, 245))
+            tf = self.font()
+            tf.setPointSize(14)
+            tf.setWeight(QtGui.QFont.DemiBold)
+            painter.setFont(tf)
+            painter.setPen(QtGui.QColor(238, 242, 252, 245))
             painter.drawText(
-                QtCore.QRectF(inner.left() + 24, inner.center().y() - 48, inner.width() - 48, 30),
+                QtCore.QRectF(rect.left() + 24, rect.center().y() - 48, rect.width() - 48, 30),
                 QtCore.Qt.AlignCenter,
                 self._empty_title,
             )
-
-            sub_font = self.font()
-            sub_font.setPointSize(9)
-            painter.setFont(sub_font)
-            painter.setPen(QtGui.QColor(210, 228, 252, 190))
+            sf = self.font()
+            sf.setPointSize(9)
+            painter.setFont(sf)
+            painter.setPen(QtGui.QColor(197, 206, 226, 195))
             painter.drawText(
-                QtCore.QRectF(inner.left() + 40, inner.center().y() - 16, inner.width() - 80, 28),
+                QtCore.QRectF(rect.left() + 40, rect.center().y() - 16, rect.width() - 80, 28),
                 QtCore.Qt.AlignCenter,
                 self._empty_subtitle,
             )
 
-        # Floating top-left HUD glass pill (refracts live blurred video!)
+        # Floating Top-Left Camera HUD Pill (clamped so it never overlaps the Top-Right Wink/Pinch Meter)
+        wm_w, wm_h = 212.0, 46.0
+        wm_rect = QtCore.QRectF(rect.right() - wm_w - 16.0, rect.top() + 16.0, wm_w, wm_h)
+
         hud_font = self.font()
         hud_font.setPointSize(8)
         hud_font.setWeight(QtGui.QFont.DemiBold)
         fm = QtGui.QFontMetrics(hud_font)
-        hud_w = max(145, fm.horizontalAdvance(self._hud_label) + 32)
-        hud_rect = QtCore.QRectF(inner.left() + 14, inner.top() + 14, hud_w, 28)
-        draw_liquid_glass_surface(
-            painter,
-            hud_rect,
-            radius=14.0,
-            palette=DARK_PALETTE,
-            backdrop_pixmap=self._live_blur_pm,
-            backdrop_offset=QtCore.QPoint(0, 0),
-            tint_color=QtGui.QColor(10, 16, 30, 105),
-            border_width=1.0,
-            draw_shadow=False,
-        )
+        max_hud_w = max(140.0, wm_rect.left() - (rect.left() + 16.0) - 12.0)
+        hud_w = min(max_hud_w, max(150.0, float(fm.horizontalAdvance(self._hud_label) + 28)))
+        hud_rect = QtCore.QRectF(rect.left() + 16, rect.top() + 16, hud_w, 30)
+        painter.setBrush(QtGui.QColor(12, 19, 36, 195))
+        painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 56), 1.0))
+        painter.drawRoundedRect(hud_rect, 15.0, 15.0)
         painter.setFont(hud_font)
-        painter.setPen(QtGui.QColor(244, 249, 255, 242))
-        painter.drawText(hud_rect, QtCore.Qt.AlignCenter, self._hud_label)
+        painter.setPen(QtGui.QColor(242, 246, 255, 242))
+        hud_text = fm.elidedText(self._hud_label, QtCore.Qt.ElideRight, int(hud_w - 20))
+        painter.drawText(hud_rect, QtCore.Qt.AlignCenter, hud_text)
 
-        # Floating top-right live Wink / Pinch Meter pill
+        # Floating Top-Right Wink / Pinch Meter Pill
         ws = self._wink_state
-        wm_w, wm_h = 204.0, 44.0
-        wm_rect = QtCore.QRectF(inner.right() - wm_w - 14.0, inner.top() + 14.0, wm_w, wm_h)
-        draw_liquid_glass_surface(
-            painter,
-            wm_rect,
-            radius=14.0,
-            palette=DARK_PALETTE,
-            backdrop_pixmap=self._live_blur_pm,
-            backdrop_offset=QtCore.QPoint(0, 0),
-            tint_color=QtGui.QColor(10, 16, 30, 118),
-            border_width=1.0,
-            draw_shadow=False,
-        )
+        painter.setBrush(QtGui.QColor(12, 19, 36, 204))
+        painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 56), 1.0))
+        painter.drawRoundedRect(wm_rect, 14.0, 14.0)
+
         wm_font = self.font()
         wm_font.setPointSize(7)
         wm_font.setWeight(QtGui.QFont.DemiBold)
@@ -490,134 +490,246 @@ class LiquidVideoViewport(QtWidgets.QWidget):
 
         if ws.get("mode") == "hand":
             if not ws.get("hand_model_ok", True):
-                painter.setPen(QtGui.QColor(255, 179, 64, 240))
+                painter.setPen(QtGui.QColor(255, 179, 64, 242))
                 painter.drawText(wm_rect, QtCore.Qt.AlignCenter, "HAND  •  MODEL MISSING")
             elif not ws.get("hand_detected"):
-                painter.setPen(QtGui.QColor(210, 224, 245, 190))
+                painter.setPen(QtGui.QColor(205, 214, 232, 200))
                 painter.drawText(wm_rect, QtCore.Qt.AlignCenter, "PINCH  •  NO HAND")
             else:
                 thresh = ws["pinch_threshold"]
-                i_val = ws["index_pinch"]
-                m_val = ws["middle_pinch"]
+                i_val, m_val = ws["index_pinch"], ws["middle_pinch"]
                 dragging = ws.get("left_drag_active", False)
-                rows = (
-                    ("I", i_val, m_val, wm_rect.top() + 13.0),
-                    ("M", m_val, i_val, wm_rect.top() + 30.0),
-                )
-                bar_x = wm_rect.left() + 26.0
-                bar_w = 122.0
-                bar_h = 7.0
+                rows = (("I", i_val, m_val, wm_rect.top() + 14.0), ("M", m_val, i_val, wm_rect.top() + 31.0))
+                bar_x, bar_w, bar_h = wm_rect.left() + 26.0, 128.0, 7.0
                 for label, val, other, cy in rows:
                     is_hold = dragging and label == "I"
                     pinched = val >= thresh
                     both_pinched = pinched and (other >= thresh) and not dragging
                     if is_hold or (pinched and not both_pinched and not dragging):
-                        bar_col = QtGui.QColor(48, 209, 88, 245)  # green = click / holding!
+                        bar_col = QtGui.QColor(48, 209, 88, 248)
                     elif both_pinched:
-                        bar_col = QtGui.QColor(255, 179, 64, 240)  # amber = fist ignored
+                        bar_col = QtGui.QColor(255, 179, 64, 242)
                     else:
-                        bar_col = QtGui.QColor(90, 200, 250, 225) if label == "I" else QtGui.QColor(180, 145, 255, 225)
+                        bar_col = QtGui.QColor(90, 200, 250, 230) if label == "I" else QtGui.QColor(192, 132, 252, 230)
 
-                    painter.setPen(QtGui.QColor(244, 249, 255, 235))
-                    painter.drawText(
-                        QtCore.QRectF(wm_rect.left() + 8.0, cy - 7.0, 16.0, 14.0),
-                        QtCore.Qt.AlignCenter,
-                        label,
-                    )
-                    track = QtCore.QRectF(bar_x, cy - bar_h / 2.0, bar_w, bar_h)
+                    painter.setPen(QtGui.QColor(244, 248, 255, 240))
+                    painter.drawText(QtCore.QRectF(wm_rect.left() + 8.0, cy - 7.0, 16.0, 14.0), QtCore.Qt.AlignCenter, label)
                     painter.setPen(QtCore.Qt.NoPen)
-                    painter.setBrush(QtGui.QColor(255, 255, 255, 38))
-                    painter.drawRoundedRect(track, 3.5, 3.5)
-
-                    fill_w = max(0.0, min(bar_w, bar_w * val))
-                    if fill_w > 0.5:
+                    painter.setBrush(QtGui.QColor(255, 255, 255, 42))
+                    painter.drawRoundedRect(QtCore.QRectF(bar_x, cy - bar_h / 2.0, bar_w, bar_h), 3.5, 3.5)
+                    fw = max(0.0, min(bar_w, bar_w * val))
+                    if fw > 0.5:
                         painter.setBrush(bar_col)
-                        painter.drawRoundedRect(
-                            QtCore.QRectF(bar_x, cy - bar_h / 2.0, fill_w, bar_h), 3.5, 3.5
-                        )
+                        painter.drawRoundedRect(QtCore.QRectF(bar_x, cy - bar_h / 2.0, fw, bar_h), 3.5, 3.5)
                     tx = bar_x + bar_w * thresh
-                    painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 225), 1.5))
-                    painter.drawLine(
-                        QtCore.QPointF(tx, cy - bar_h / 2.0 - 2.0),
-                        QtCore.QPointF(tx, cy + bar_h / 2.0 + 2.0),
-                    )
+                    painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 225), 1.4))
+                    painter.drawLine(QtCore.QPointF(tx, cy - 5.5), QtCore.QPointF(tx, cy + 5.5))
                     val_text = "HOLD" if is_hold else f"{val:.2f}"
-                    painter.setPen(bar_col if (is_hold or pinched) else QtGui.QColor(228, 238, 252, 225))
-                    painter.drawText(
-                        QtCore.QRectF(bar_x + bar_w + 6.0, cy - 7.0, 42.0, 14.0),
-                        QtCore.Qt.AlignVCenter | QtCore.Qt.AlignRight,
-                        val_text,
-                    )
+                    painter.setPen(bar_col if (is_hold or pinched) else QtGui.QColor(228, 236, 250, 228))
+                    painter.drawText(QtCore.QRectF(bar_x + bar_w + 6.0, cy - 7.0, 44.0, 14.0), QtCore.Qt.AlignVCenter | QtCore.Qt.AlignRight, val_text)
         elif not ws["face_detected"]:
-            painter.setPen(QtGui.QColor(210, 224, 245, 190))
+            painter.setPen(QtGui.QColor(205, 214, 232, 200))
             painter.drawText(wm_rect, QtCore.Qt.AlignCenter, "WINK  •  NO FACE")
         elif not ws["ok"]:
-            painter.setPen(QtGui.QColor(255, 179, 64, 240))
+            painter.setPen(QtGui.QColor(255, 179, 64, 242))
             painter.drawText(wm_rect, QtCore.Qt.AlignCenter, "WINK  •  NO BLENDSHAPES")
         else:
-            close_t = ws["close"]
-            open_t = ws["open"]
-            l_val = ws["left"]
-            r_val = ws["right"]
-            rows = (
-                ("L", l_val, r_val, wm_rect.top() + 13.0),
-                ("R", r_val, l_val, wm_rect.top() + 30.0),
-            )
-            bar_x = wm_rect.left() + 26.0
-            bar_w = 122.0
-            bar_h = 7.0
+            close_t, open_t = ws["close"], ws["open"]
+            l_val, r_val = ws["left"], ws["right"]
+            rows = (("L", l_val, r_val, wm_rect.top() + 14.0), ("R", r_val, l_val, wm_rect.top() + 31.0))
+            bar_x, bar_w, bar_h = wm_rect.left() + 26.0, 128.0, 7.0
             for label, val, other, cy in rows:
                 valid_wink = (val >= close_t) and (other <= open_t)
-                blocked_by_other = (val >= close_t) and (other > open_t)
-
-                if valid_wink:
-                    bar_col = QtGui.QColor(48, 209, 88, 240)  # mint/green = valid wink!
-                elif blocked_by_other:
-                    bar_col = QtGui.QColor(255, 179, 64, 240)  # amber = other eye squinting too much
-                else:
-                    bar_col = QtGui.QColor(90, 200, 250, 225)  # cyan = open / below threshold
-
-                painter.setPen(QtGui.QColor(244, 249, 255, 235))
-                painter.drawText(
-                    QtCore.QRectF(wm_rect.left() + 8.0, cy - 7.0, 16.0, 14.0),
-                    QtCore.Qt.AlignCenter,
-                    label,
+                blocked = (val >= close_t) and (other > open_t)
+                bar_col = (
+                    QtGui.QColor(48, 209, 88, 248) if valid_wink
+                    else (QtGui.QColor(255, 179, 64, 242) if blocked else QtGui.QColor(90, 200, 250, 230))
                 )
-
-                track = QtCore.QRectF(bar_x, cy - bar_h / 2.0, bar_w, bar_h)
+                painter.setPen(QtGui.QColor(244, 248, 255, 240))
+                painter.drawText(QtCore.QRectF(wm_rect.left() + 8.0, cy - 7.0, 16.0, 14.0), QtCore.Qt.AlignCenter, label)
                 painter.setPen(QtCore.Qt.NoPen)
-                painter.setBrush(QtGui.QColor(255, 255, 255, 38))
-                painter.drawRoundedRect(track, 3.5, 3.5)
-
-                fill_w = max(0.0, min(bar_w, bar_w * val))
-                if fill_w > 0.5:
+                painter.setBrush(QtGui.QColor(255, 255, 255, 42))
+                painter.drawRoundedRect(QtCore.QRectF(bar_x, cy - bar_h / 2.0, bar_w, bar_h), 3.5, 3.5)
+                fw = max(0.0, min(bar_w, bar_w * val))
+                if fw > 0.5:
                     painter.setBrush(bar_col)
-                    painter.drawRoundedRect(
-                        QtCore.QRectF(bar_x, cy - bar_h / 2.0, fill_w, bar_h), 3.5, 3.5
+                    painter.drawRoundedRect(QtCore.QRectF(bar_x, cy - bar_h / 2.0, fw, bar_h), 3.5, 3.5)
+                ox, cx_t = bar_x + bar_w * open_t, bar_x + bar_w * close_t
+                painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 110), 1.0))
+                painter.drawLine(QtCore.QPointF(ox, cy - 5.0), QtCore.QPointF(ox, cy + 5.0))
+                painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 225), 1.4))
+                painter.drawLine(QtCore.QPointF(cx_t, cy - 5.5), QtCore.QPointF(cx_t, cy + 5.5))
+                painter.setPen(bar_col if (valid_wink or blocked) else QtGui.QColor(228, 236, 250, 228))
+                painter.drawText(QtCore.QRectF(bar_x + bar_w + 6.0, cy - 7.0, 44.0, 14.0), QtCore.Qt.AlignVCenter | QtCore.Qt.AlignRight, f"{val:.2f}")
+
+        # Floating Top-Left Interactive Voice Commands Pill & Collapsible Context Menu
+        vf = self.font()
+        vf.setPointSize(7)
+        vf.setWeight(QtGui.QFont.DemiBold)
+        vfm = QtGui.QFontMetrics(vf)
+
+        if self._voice_active:
+            v_label = f'MIC  •  "{self._voice_last_cmd.upper()}"' if self._voice_last_cmd else "MIC  •  LISTENING"
+            vw = min(max_hud_w, max(186.0, float(vfm.horizontalAdvance(v_label) + 86)))
+        else:
+            v_label = "VOICE COMMANDS"
+            vw = min(max_hud_w, max(164.0, float(vfm.horizontalAdvance(v_label) + 58)))
+
+        v_rect = QtCore.QRectF(rect.left() + 16.0, hud_rect.bottom() + 8.0, vw, 28.0)
+        self._voice_pill_rect = v_rect
+
+        pill_bg = QtGui.QColor(22, 33, 58, 224) if (self._voice_pill_hover or self._voice_menu_open) else QtGui.QColor(12, 19, 36, 198)
+        pill_bd = QtGui.QColor(72, 245, 196, 165) if self._voice_active else (
+            QtGui.QColor(176, 198, 255, 145) if (self._voice_pill_hover or self._voice_menu_open) else QtGui.QColor(255, 255, 255, 62)
+        )
+        painter.setBrush(pill_bg)
+        painter.setPen(QtGui.QPen(pill_bd, 1.0))
+        painter.drawRoundedRect(v_rect, 14.0, 14.0)
+
+        if self._voice_active:
+            # Pulsing green dot + 4 live audio level bars
+            dot_c = QtCore.QPointF(v_rect.left() + 14.0, v_rect.center().y())
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(QtGui.QColor(48, 209, 88, 245))
+            painter.drawEllipse(dot_c, 3.8, 3.8)
+
+            lvl = self._voice_level
+            for bi, mult in enumerate((0.55, 1.0, 0.85, 0.60)):
+                bh = max(3.5, min(14.0, 3.5 + 11.5 * lvl * mult))
+                bx = v_rect.left() + 24.0 + bi * 5.0
+                painter.setBrush(QtGui.QColor(72, 245, 196, 235) if lvl > 0.08 else QtGui.QColor(170, 190, 220, 110))
+                painter.drawRoundedRect(QtCore.QRectF(bx, v_rect.center().y() - bh / 2.0, 3.0, bh), 1.5, 1.5)
+            text_left = v_rect.left() + 47.0
+        else:
+            # Crisp subtle mic icon indicator
+            mcx, mcy = v_rect.left() + 16.0, v_rect.center().y()
+            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.setPen(QtGui.QPen(QtGui.QColor(176, 198, 255, 225), 1.3, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            painter.drawRoundedRect(QtCore.QRectF(mcx - 2.2, mcy - 5.2, 4.4, 6.4), 2.2, 2.2)
+            painter.drawArc(QtCore.QRectF(mcx - 4.4, mcy - 2.2, 8.8, 6.2), 180 * 16, 180 * 16)
+            painter.drawLine(QtCore.QPointF(mcx, mcy + 4.0), QtCore.QPointF(mcx, mcy + 5.8))
+            text_left = v_rect.left() + 28.0
+
+        painter.setFont(vf)
+        painter.setPen(QtGui.QColor(236, 246, 255, 244))
+        text_w = max(40.0, v_rect.right() - text_left - 24.0)
+        vt = vfm.elidedText(v_label, QtCore.Qt.ElideRight, int(text_w))
+        painter.drawText(
+            QtCore.QRectF(text_left, v_rect.top(), text_w, v_rect.height()),
+            QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
+            vt,
+        )
+
+        # Expand / collapse chevron on right side of pill
+        chx, chy = v_rect.right() - 13.0, v_rect.center().y()
+        painter.setPen(QtGui.QPen(QtGui.QColor(200, 216, 244, 220), 1.5, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+        if self._voice_menu_open:
+            painter.drawLine(QtCore.QPointF(chx - 3.5, chy + 1.5), QtCore.QPointF(chx, chy - 2.0))
+            painter.drawLine(QtCore.QPointF(chx, chy - 2.0), QtCore.QPointF(chx + 3.5, chy + 1.5))
+        else:
+            painter.drawLine(QtCore.QPointF(chx - 3.5, chy - 1.5), QtCore.QPointF(chx, chy + 2.0))
+            painter.drawLine(QtCore.QPointF(chx, chy + 2.0), QtCore.QPointF(chx + 3.5, chy - 1.5))
+
+        # Collapsible Voice Commands Reference Context Menu Card
+        if self._voice_menu_open:
+            menu_w = min(296.0, rect.width() - 32.0)
+            # Compute dynamic height from VOICE_COMMAND_GROUPS
+            menu_h = 34.0  # top padding + footer
+            for _gname, items in VOICE_COMMAND_GROUPS:
+                menu_h += 22.0 + len(items) * 22.0 + 6.0
+            menu_h = min(menu_h, max(160.0, rect.height() - (v_rect.bottom() + 92.0)))
+            m_rect = QtCore.QRectF(rect.left() + 16.0, v_rect.bottom() + 6.0, menu_w, menu_h)
+            self._voice_menu_rect = m_rect
+
+            # Soft elevation shadow
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(QtGui.QColor(0, 0, 0, 95))
+            painter.drawRoundedRect(m_rect.translated(0, 4.0), 16.0, 16.0)
+
+            # Translucent M3 Surface Container High card over viewport
+            painter.setBrush(QtGui.QColor(15, 22, 40, 232))
+            painter.setPen(QtGui.QPen(QtGui.QColor(176, 198, 255, 88), 1.0))
+            painter.drawRoundedRect(m_rect, 16.0, 16.0)
+
+            y_cur = m_rect.top() + 10.0
+            sec_font = self.font()
+            sec_font.setPointSize(7)
+            sec_font.setWeight(QtGui.QFont.Bold)
+            sec_font.setLetterSpacing(QtGui.QFont.AbsoluteSpacing, 0.7)
+
+            act_font = self.font()
+            act_font.setPointSize(8)
+            act_font.setWeight(QtGui.QFont.DemiBold)
+
+            phr_font = self.font()
+            phr_font.setPointSize(8)
+            phr_font.setWeight(QtGui.QFont.Medium)
+
+            for g_idx, (gname, items) in enumerate(VOICE_COMMAND_GROUPS):
+                if g_idx > 0:
+                    painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 24), 1.0))
+                    painter.drawLine(
+                        QtCore.QPointF(m_rect.left() + 12.0, y_cur - 2.0),
+                        QtCore.QPointF(m_rect.right() - 12.0, y_cur - 2.0),
+                    )
+                    y_cur += 4.0
+
+                painter.setFont(sec_font)
+                painter.setPen(QtGui.QColor(152, 174, 212, 220))
+                painter.drawText(
+                    QtCore.QRectF(m_rect.left() + 12.0, y_cur, menu_w - 24.0, 16.0),
+                    QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
+                    gname,
+                )
+                y_cur += 19.0
+
+                for action_label, phrases_txt, action_ids in items:
+                    if y_cur + 22.0 > m_rect.bottom() - 24.0:
+                        break
+                    row_r = QtCore.QRectF(m_rect.left() + 8.0, y_cur, menu_w - 16.0, 20.0)
+                    is_active_row = self._voice_active and (self._voice_last_action in action_ids)
+                    if is_active_row:
+                        painter.setPen(QtCore.Qt.NoPen)
+                        painter.setBrush(QtGui.QColor(72, 245, 196, 42))
+                        painter.drawRoundedRect(row_r, 6.0, 6.0)
+
+                    painter.setFont(act_font)
+                    painter.setPen(QtGui.QColor(125, 255, 215, 255) if is_active_row else QtGui.QColor(238, 244, 255, 240))
+                    painter.drawText(
+                        QtCore.QRectF(row_r.left() + 6.0, row_r.top(), 108.0, row_r.height()),
+                        QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
+                        action_label,
                     )
 
-                # Tick marks: thin line = other-eye open limit, bright line = close threshold
-                open_x = bar_x + bar_w * open_t
-                close_x = bar_x + bar_w * close_t
-                painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 110), 1.0))
-                painter.drawLine(
-                    QtCore.QPointF(open_x, cy - bar_h / 2.0 - 1.5),
-                    QtCore.QPointF(open_x, cy + bar_h / 2.0 + 1.5),
-                )
-                painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 225), 1.5))
-                painter.drawLine(
-                    QtCore.QPointF(close_x, cy - bar_h / 2.0 - 2.0),
-                    QtCore.QPointF(close_x, cy + bar_h / 2.0 + 2.0),
-                )
+                    painter.setFont(phr_font)
+                    painter.setPen(QtGui.QColor(176, 198, 255, 238) if not is_active_row else QtGui.QColor(210, 255, 240, 255))
+                    painter.drawText(
+                        QtCore.QRectF(row_r.left() + 114.0, row_r.top(), row_r.width() - 120.0, row_r.height()),
+                        QtCore.Qt.AlignVCenter | QtCore.Qt.AlignRight,
+                        phrases_txt,
+                    )
+                    y_cur += 22.0
+                y_cur += 3.0
 
-                painter.setPen(bar_col if (valid_wink or blocked_by_other) else QtGui.QColor(228, 238, 252, 225))
-                painter.drawText(
-                    QtCore.QRectF(bar_x + bar_w + 6.0, cy - 7.0, 42.0, 14.0),
-                    QtCore.Qt.AlignVCenter | QtCore.Qt.AlignRight,
-                    f"{val:.2f}",
-                )
+            # Footer hint inside menu
+            foot_font = self.font()
+            foot_font.setPointSize(7)
+            painter.setFont(foot_font)
+            painter.setPen(QtGui.QColor(148, 166, 200, 195))
+            foot_txt = (
+                "Mic Active  •  Right-click viewport or pill to hide"
+                if self._voice_active
+                else "Press V or click Voice below to enable mic"
+            )
+            painter.drawText(
+                QtCore.QRectF(m_rect.left() + 12.0, m_rect.bottom() - 22.0, menu_w - 24.0, 18.0),
+                QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
+                foot_txt,
+            )
+        else:
+            self._voice_menu_rect = QtCore.QRectF()
 
-        # Floating top-center Dynamic Toast Pill
+        # Floating Top-Center Toast Pill (M3 Primary Container)
         if self._toast_opacity > 0.02 and self._toast_text:
             painter.save()
             painter.setOpacity(self._toast_opacity)
@@ -625,41 +737,34 @@ class LiquidVideoViewport(QtWidgets.QWidget):
             t_font.setPointSize(9)
             t_font.setWeight(QtGui.QFont.DemiBold)
             tfm = QtGui.QFontMetrics(t_font)
-            tw = min(inner.width() - 60, max(160, tfm.horizontalAdvance(self._toast_text) + 36))
-            t_rect = QtCore.QRectF(inner.center().x() - tw / 2.0, inner.top() + 14, tw, 32)
-            draw_liquid_glass_surface(
-                painter,
-                t_rect,
-                radius=16.0,
-                palette=DARK_PALETTE,
-                backdrop_pixmap=self._live_blur_pm,
-                backdrop_offset=QtCore.QPoint(0, 0),
-                tint_color=QtGui.QColor(10, 132, 255, 168),
-                border_width=1.15,
-                draw_shadow=False,
-            )
+            tw = min(rect.width() - 60, max(160, tfm.horizontalAdvance(self._toast_text) + 34))
+            t_rect = QtCore.QRectF(rect.center().x() - tw / 2.0, rect.top() + 16, tw, 32)
+            painter.setBrush(p.primary_container)
+            painter.setPen(QtGui.QPen(p.primary, 1.0))
+            painter.drawRoundedRect(t_rect, 16.0, 16.0)
             painter.setFont(t_font)
-            painter.setPen(QtGui.QColor(255, 255, 255, 250))
+            painter.setPen(p.on_primary_container)
             painter.drawText(t_rect, QtCore.Qt.AlignCenter, self._toast_text)
             painter.restore()
 
         painter.restore()
 
-        painter.setPen(QtGui.QPen(palette.border_mid, 1.0))
+        border = QtGui.QColor(p.outline_variant)
+        border.setAlpha(170)
+        painter.setPen(QtGui.QPen(border, 1.0))
         painter.setBrush(QtCore.Qt.NoBrush)
-        painter.drawRoundedRect(inner, inner_r, inner_r)
+        painter.drawRoundedRect(rect, radius, radius)
 
 
-class MetricTile(QtWidgets.QWidget):
-    """Responsive translucent telemetry tile that scales typography up in fullscreen/maximized mode."""
+class M3MetricTile(QtWidgets.QWidget):
+    """Material 3 MetricTile (`Surface Container Highest`) matching our Figma `AirControl/MetricTile` component."""
 
-    def __init__(self, title: str, initial_value: str = "--", accent_key: str = "cyan", parent=None):
+    def __init__(self, title: str, initial_value: str = "--", parent=None):
         super().__init__(parent)
         self._title = title
         self._value = initial_value
-        self._accent_key = accent_key
         self._expanded = False
-        self.setFixedHeight(56)
+        self.setFixedHeight(58)
         self.setMinimumWidth(78)
         self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
 
@@ -667,11 +772,11 @@ class MetricTile(QtWidgets.QWidget):
         expanded = bool(expanded)
         if expanded != self._expanded:
             self._expanded = expanded
-            self.setFixedHeight(84 if expanded else 56)
+            self.setFixedHeight(84 if expanded else 58)
             self.update()
 
     def sizeHint(self):
-        return QtCore.QSize(112 if self._expanded else 96, 84 if self._expanded else 56)
+        return QtCore.QSize(112 if self._expanded else 96, 84 if self._expanded else 58)
 
     def set_value(self, value: str):
         self._value = value
@@ -679,25 +784,26 @@ class MetricTile(QtWidgets.QWidget):
 
     def paintEvent(self, event):
         win = self.window()
-        palette = win.get_liquid_palette() if (win and hasattr(win, "get_liquid_palette")) else DARK_PALETTE
+        p = win.get_m3_palette() if (win and hasattr(win, "get_m3_palette")) else DARK_PALETTE
 
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
 
-        rect = QtCore.QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
-        bg = QtGui.QColor(255, 255, 255, 18) if palette.is_dark else QtGui.QColor(255, 255, 255, 118)
-        painter.setBrush(bg)
-        painter.setPen(QtGui.QPen(palette.border_mid, 1.0))
-        painter.drawRoundedRect(rect, 15.0 if self._expanded else 13.0, 15.0 if self._expanded else 13.0)
+        rect = QtCore.QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        painter.setBrush(p.surface_highest)
+        border = QtGui.QColor(p.outline_variant)
+        border.setAlpha(155)
+        painter.setPen(QtGui.QPen(border, 1.0))
+        painter.drawRoundedRect(rect, 15.0 if self._expanded else 14.0, 15.0 if self._expanded else 14.0)
 
-        pad_x = 13.0 if self._expanded else 10.0
+        pad_x = 12.0 if self._expanded else 10.0
         t_font = self.font()
-        t_font.setPointSize(9 if self._expanded else 8)
-        t_font.setWeight(QtGui.QFont.DemiBold if self._expanded else QtGui.QFont.Medium)
+        t_font.setPointSize(9 if self._expanded else 7)
+        t_font.setWeight(QtGui.QFont.Medium)
         painter.setFont(t_font)
-        painter.setPen(palette.text_muted)
+        painter.setPen(p.on_surface_variant)
         painter.drawText(
-            QtCore.QRectF(rect.x() + pad_x, rect.y() + (10 if self._expanded else 6), rect.width() - pad_x * 2, 18),
+            QtCore.QRectF(rect.x() + pad_x, rect.y() + (10 if self._expanded else 7), rect.width() - pad_x * 2, 16),
             QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
             self._title.upper(),
         )
@@ -706,11 +812,11 @@ class MetricTile(QtWidgets.QWidget):
         v_font.setPointSize(16 if self._expanded else 11)
         v_font.setWeight(QtGui.QFont.DemiBold)
         painter.setFont(v_font)
-        painter.setPen(palette.text_primary)
+        painter.setPen(p.on_surface)
         painter.drawText(
             QtCore.QRectF(
                 rect.x() + pad_x,
-                rect.y() + (34 if self._expanded else 24),
+                rect.y() + (34 if self._expanded else 25),
                 rect.width() - pad_x * 2,
                 38 if self._expanded else 26,
             ),
@@ -719,25 +825,95 @@ class MetricTile(QtWidgets.QWidget):
         )
 
 
-class LiquidGlassComboBox(QtWidgets.QComboBox):
-    """QComboBox with a crisp anti-aliased vector chevron matching iOS 26 Liquid Glass."""
+class M3OutlinedDropdown(QtWidgets.QWidget):
+    """Material 3 Outlined Text Field style dropdown with crisp floating top caption and zero clipping."""
+
+    currentIndexChanged = QtCore.pyqtSignal(int)
+
+    def __init__(self, caption: str, parent=None):
+        super().__init__(parent)
+        self._caption = caption
+        self.setFixedHeight(45)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(10, 4, 8, 3)
+        lay.setSpacing(0)
+
+        self.cap_lbl = QtWidgets.QLabel(caption)
+        cf = self.cap_lbl.font()
+        cf.setPointSize(7)
+        cf.setWeight(QtGui.QFont.Medium)
+        self.cap_lbl.setFont(cf)
+        lay.addWidget(self.cap_lbl)
+
+        self.combo = QtWidgets.QComboBox()
+        self.combo.setFixedHeight(22)
+        self.combo.currentIndexChanged.connect(self.currentIndexChanged.emit)
+        lay.addWidget(self.combo)
+
+    def apply_palette(self, p):
+        fg = f"rgb({p.on_surface.red()},{p.on_surface.green()},{p.on_surface.blue()})"
+        fgv = f"rgb({p.on_surface_variant.red()},{p.on_surface_variant.green()},{p.on_surface_variant.blue()})"
+        pop_bg = f"rgb({p.surface_high.red()},{p.surface_high.green()},{p.surface_high.blue()})"
+        sel_bg = f"rgb({p.primary.red()},{p.primary.green()},{p.primary.blue()})"
+        sel_fg = f"rgb({p.on_primary.red()},{p.on_primary.green()},{p.on_primary.blue()})"
+        bd = f"rgb({p.outline_variant.red()},{p.outline_variant.green()},{p.outline_variant.blue()})"
+        self.cap_lbl.setStyleSheet(f"color: {fgv}; background: transparent;")
+        self.combo.setStyleSheet(
+            f"""
+            QComboBox {{
+                background: transparent;
+                color: {fg};
+                border: none;
+                padding: 0px 18px 0px 0px;
+                font-size: 9pt;
+                font-weight: 500;
+            }}
+            QComboBox::drop-down {{
+                subcontrol-origin: padding;
+                subcontrol-position: center right;
+                width: 18px;
+                border: none;
+            }}
+            QComboBox::down-arrow {{
+                image: none;
+                border: none;
+                width: 0px;
+                height: 0px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: {pop_bg};
+                color: {fg};
+                border: 1px solid {bd};
+                border-radius: 10px;
+                selection-background-color: {sel_bg};
+                selection-color: {sel_fg};
+                padding: 4px;
+            }}
+            """
+        )
+        self.update()
 
     def paintEvent(self, event):
-        super().paintEvent(event)
         win = self.window()
-        palette = win.get_liquid_palette() if (win and hasattr(win, "get_liquid_palette")) else DARK_PALETTE
+        p = win.get_m3_palette() if (win and hasattr(win, "get_m3_palette")) else DARK_PALETTE
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        cx = self.width() - 15.0
-        cy = self.height() / 2.0
-        pen = QtGui.QPen(palette.text_secondary, 1.6, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin)
-        painter.setPen(pen)
-        painter.drawLine(QtCore.QPointF(cx - 4.0, cy - 2.0), QtCore.QPointF(cx, cy + 2.2))
-        painter.drawLine(QtCore.QPointF(cx, cy + 2.2), QtCore.QPointF(cx + 4.0, cy - 2.0))
+        rect = QtCore.QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        painter.setBrush(QtCore.Qt.NoBrush)
+        painter.setPen(QtGui.QPen(p.outline, 1.0))
+        painter.drawRoundedRect(rect, 11.0, 11.0)
+
+        # Clean M3 dropdown chevron on right side
+        cx = rect.right() - 13.0
+        cy = rect.center().y() + 5.0
+        painter.setPen(QtGui.QPen(p.on_surface_variant, 1.5, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+        painter.drawLine(QtCore.QPointF(cx - 3.6, cy - 1.8), QtCore.QPointF(cx, cy + 2.0))
+        painter.drawLine(QtCore.QPointF(cx, cy + 2.0), QtCore.QPointF(cx + 3.6, cy - 1.8))
 
 
 class AirControlWindow(QtWidgets.QWidget):
-    """Air Control — iOS 26 Liquid Glass desktop GUI with real Windows 11 DWM Acrylic transparency & 4K 30fps input."""
+    """Air Control — Material 3 Expressive (`Blue DT` & `Blue LT`) desktop GUI synced with Figma."""
 
     hotkey_f7_signal = QtCore.pyqtSignal()
 
@@ -749,15 +925,13 @@ class AirControlWindow(QtWidgets.QWidget):
         self._dwm_applied = False
 
         self.setWindowTitle("Air Control")
-        # Keep standard Qt.Window + CustomizeWindowHint (no FramelessWindowHint, no SystemMenuHint)
-        # so WS_EX_LAYERED stays False for native Windows 11 DWM Acrylic AND OS caption buttons stay hidden!
         self.setWindowFlags(QtCore.Qt.Window | QtCore.Qt.CustomizeWindowHint)
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
         self.setAttribute(QtCore.Qt.WA_NoSystemBackground, True)
-        self._min_win_w = 1100
-        self._min_win_h = 784
+        self._min_win_w = 1140
+        self._min_win_h = 872
         self.setMinimumSize(self._min_win_w, self._min_win_h)
-        self.resize(1280, 824)
+        self.resize(1360, 908)
 
         self._cameras = [0] if demo_mode else (probe_cameras(4) or [0])
         default_cam = 1 if 1 in self._cameras else self._cameras[0]
@@ -766,9 +940,15 @@ class AirControlWindow(QtWidgets.QWidget):
         )
         self.engine.frame_ready.connect(self._on_frame_ready)
         self.engine.status_changed.connect(self._on_status_changed)
+        self.engine.supported_presets_ready.connect(self._on_supported_presets_ready)
         self.engine.failsafe_triggered.connect(self._on_failsafe_triggered)
         self.engine.blink_clicked.connect(self._on_blink_clicked)
         self.engine.pinch_clicked.connect(self._on_pinch_clicked)
+
+        self.voice_engine = VoiceCommandEngine()
+        self.voice_engine.command_detected.connect(self._on_voice_command)
+        self.voice_engine.status_changed.connect(self._on_voice_status)
+        self.voice_engine.level_changed.connect(self._on_voice_level)
 
         self.cursor_overlay = LiquidGlassCursorOverlay(radius=44)
 
@@ -785,11 +965,11 @@ class AirControlWindow(QtWidgets.QWidget):
                 self._hotkey_registered = False
 
         if demo_mode:
-            self._load_demo_scene()
+            self._load_demo_scene("face")
         else:
             QtCore.QTimer.singleShot(250, self._start_tracking)
 
-    def get_liquid_palette(self):
+    def get_m3_palette(self):
         return self._palette
 
     def _apply_dwm_backdrop(self):
@@ -805,7 +985,6 @@ class AirControlWindow(QtWidgets.QWidget):
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QtCore.QEvent.WindowStateChange:
-            # Re-ensure WS_SYSMENU stays stripped across maximize/restore transitions
             QtCore.QTimer.singleShot(0, self._apply_dwm_backdrop)
             QtCore.QTimer.singleShot(0, self._update_responsive_layout)
 
@@ -814,20 +993,16 @@ class AirControlWindow(QtWidgets.QWidget):
         self._update_responsive_layout()
 
     def _update_responsive_layout(self):
-        """Scale inspector width and Live Telemetry prominence cleanly in maximized/fullscreen views."""
         is_large = (
             self.isMaximized()
             or self.isFullScreen()
             or self.height() >= 960
-            or self.width() >= 1580
+            or self.width() >= 1600
         )
-        if is_large:
-            target_w = min(540, max(410, int(self.width() * 0.25)))
-        else:
-            target_w = 362
+        target_w = min(540, max(424, int(self.width() * 0.26))) if is_large else 388
 
-        if hasattr(self, "inspector_container") and self.inspector_container.width() != target_w:
-            self.inspector_container.setFixedWidth(target_w)
+        if hasattr(self, "inspector_panel") and self.inspector_panel.width() != target_w:
+            self.inspector_panel.setFixedWidth(target_w)
 
         if hasattr(self, "tile_yaw"):
             for tile in (self.tile_yaw, self.tile_pitch, self.tile_pos):
@@ -837,7 +1012,6 @@ class AirControlWindow(QtWidgets.QWidget):
             self.lbl_tel_header.setFont(f)
 
     def nativeEvent(self, eventType, message):
-        """Native Windows 11 borderless Acrylic chrome with strict minimum resize limits and hidden OS buttons."""
         if sys.platform == "win32" and eventType == b"windows_generic_MSG":
             msg = ctypes.wintypes.MSG.from_address(int(message))
 
@@ -849,7 +1023,6 @@ class AirControlWindow(QtWidgets.QWidget):
                 return True, 0
 
             if msg.message == WM_NCCALCSIZE and msg.wParam:
-                # When maximized, keep client area inside visible monitor bounds
                 if ctypes.windll.user32.IsZoomed(msg.hWnd):
                     params = _NCCALCSIZE_PARAMS.from_address(msg.lParam)
                     pad = ctypes.windll.user32.GetSystemMetrics(SM_CXPADDEDBORDER)
@@ -869,7 +1042,7 @@ class AirControlWindow(QtWidgets.QWidget):
                 w, h = self.width(), self.height()
                 border = 8
 
-                if not self.isMaximized():
+                if not self.isMaximized() and not self.isFullScreen():
                     left = lx < border
                     right = lx >= w - border
                     top = ly < border
@@ -891,7 +1064,6 @@ class AirControlWindow(QtWidgets.QWidget):
                     if bottom:
                         return True, HTBOTTOM
 
-                # Allow dragging from non-interactive regions of the header bar
                 if ly <= self.header.geometry().bottom():
                     child = self.childAt(local_pos)
                     drag_ok = {
@@ -900,7 +1072,7 @@ class AirControlWindow(QtWidgets.QWidget):
                         self.brand_mark,
                         self.title_lbl,
                         self.subtitle_lbl,
-                        self.status_badge,
+                        self.status_chip,
                     }
                     if child in drag_ok:
                         return True, HTCAPTION
@@ -909,14 +1081,14 @@ class AirControlWindow(QtWidgets.QWidget):
 
     def _build_ui(self):
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
 
-        # --- Top Floating Liquid Glass Header Bar ---
-        self.header = LiquidGlassPanel(radius=20.0, draw_shadow=True)
-        self.header.setFixedHeight(54)
+        # --- TOP MATERIAL 3 APP BAR ---
+        self.header = M3SurfaceCard(radius=20.0, tone="container")
+        self.header.setFixedHeight(58)
         h_layout = QtWidgets.QHBoxLayout(self.header)
-        h_layout.setContentsMargins(14, 7, 12, 7)
+        h_layout.setContentsMargins(16, 8, 12, 8)
         h_layout.setSpacing(12)
 
         self.brand_mark = BrandMarkWidget()
@@ -925,15 +1097,15 @@ class AirControlWindow(QtWidgets.QWidget):
         title_col = QtWidgets.QVBoxLayout()
         title_col.setSpacing(0)
         self.title_lbl = QtWidgets.QLabel("Air Control")
-        t_font = self.title_lbl.font()
-        t_font.setPointSize(12)
-        t_font.setWeight(QtGui.QFont.DemiBold)
-        self.title_lbl.setFont(t_font)
+        tf = self.title_lbl.font()
+        tf.setPointSize(12)
+        tf.setWeight(QtGui.QFont.DemiBold)
+        self.title_lbl.setFont(tf)
 
-        self.subtitle_lbl = QtWidgets.QLabel("Spatial Gaze Control")
-        s_font = self.subtitle_lbl.font()
-        s_font.setPointSize(8)
-        self.subtitle_lbl.setFont(s_font)
+        self.subtitle_lbl = QtWidgets.QLabel("Face Gaze • Wink Click")
+        sf = self.subtitle_lbl.font()
+        sf.setPointSize(8)
+        self.subtitle_lbl.setFont(sf)
 
         title_col.addWidget(self.title_lbl)
         title_col.addWidget(self.subtitle_lbl)
@@ -941,108 +1113,114 @@ class AirControlWindow(QtWidgets.QWidget):
 
         h_layout.addStretch(1)
 
-        self.view_segment = LiquidGlassSegmentedControl(["Camera + Cube", "Split View", "Face Mesh"])
-        self.view_segment.setFixedWidth(366)
+        # Center M3 3-segment View Mode Segmented Button
+        self.view_segment = M3SegmentedButton(["Camera + Cube", "Split View", "Mesh"])
+        self.view_segment.setFixedWidth(416)
         self.view_segment.currentIndexChanged.connect(self._on_view_mode_changed)
         h_layout.addWidget(self.view_segment)
 
         h_layout.addStretch(1)
 
-        self.status_badge = StatusBadgePill()
-        h_layout.addWidget(self.status_badge)
+        # Right Status Chip + Dark/Light M3 Chip + Window Controls
+        self.status_chip = M3StatusChip()
+        h_layout.addWidget(self.status_chip)
 
-        self.theme_btn = LiquidGlassButton("", icon_name="sun", radius=16.0)
-        self.theme_btn.setFixedSize(34, 34)
-        self.theme_btn.setToolTip("Switch Light / Dark Liquid Glass")
+        self.theme_btn = M3Button("Dark M3", variant="outlined")
+        self.theme_btn.setFixedHeight(32)
+        self.theme_btn.setMinimumWidth(82)
+        self.theme_btn.setToolTip("Switch Dark M3 / Light M3")
         self.theme_btn.clicked.connect(self._toggle_theme)
         h_layout.addWidget(self.theme_btn)
 
-        self.min_btn = LiquidGlassButton("", icon_name="minimize", radius=16.0)
+        self.min_btn = M3Button("", variant="icon", icon_name="minimize")
         self.min_btn.setFixedSize(32, 32)
         self.min_btn.clicked.connect(self.showMinimized)
 
-        self.max_btn = LiquidGlassButton("", icon_name="maximize", radius=16.0)
-        self.max_btn.setFixedSize(32, 32)
-        self.max_btn.clicked.connect(self._toggle_maximize)
+        self.fs_btn = M3Button("", variant="icon", icon_name="fullscreen")
+        self.fs_btn.setFixedSize(32, 32)
+        self.fs_btn.setToolTip("Toggle Fullscreen (F11)")
+        self.fs_btn.clicked.connect(self._toggle_fullscreen)
 
-        self.close_btn = LiquidGlassButton("", icon_name="close", accent=None, radius=16.0)
+        self.close_btn = M3Button("", variant="icon", icon_name="close")
         self.close_btn.setFixedSize(32, 32)
         self.close_btn.clicked.connect(self.close)
 
         h_layout.addWidget(self.min_btn)
-        h_layout.addWidget(self.max_btn)
+        h_layout.addWidget(self.fs_btn)
         h_layout.addWidget(self.close_btn)
 
         root.addWidget(self.header)
 
-        # --- Main Two-Column Body ---
+        # --- MAIN TWO-COLUMN M3 WORKSPACE ---
         body = QtWidgets.QHBoxLayout()
-        body.setSpacing(12)
+        body.setSpacing(14)
 
-        self.viewport = LiquidVideoViewport()
+        self.viewport = M3SpatialViewport()
         self.viewport.retry_clicked.connect(self._start_tracking)
 
-        self.track_btn = LiquidGlassButton("Pause", icon_name="pause", accent=None, radius=18.0)
-        self.track_btn.setFixedHeight(40)
-        self.track_btn.setMinimumWidth(106)
+        self.track_btn = M3Button("Pause", variant="tonal")
+        self.track_btn.setFixedHeight(38)
+        self.track_btn.setMinimumWidth(86)
         self.track_btn.clicked.connect(self._toggle_tracking)
 
-        self.mouse_btn = LiquidGlassButton("Mouse F7", icon_name="cursor", accent="blue", radius=18.0, checkable=True)
-        self.mouse_btn.setFixedHeight(40)
-        self.mouse_btn.setMinimumWidth(128)
+        self.mouse_btn = M3Button("Mouse F7", variant="tonal", active_variant="filled", checkable=True)
+        self.mouse_btn.setFixedHeight(38)
+        self.mouse_btn.setMinimumWidth(110)
         self.mouse_btn.toggled.connect(self._on_mouse_toggled)
 
-        self.cal_btn = LiquidGlassButton("Calibrate C", icon_name="crosshair", accent=None, radius=18.0)
-        self.cal_btn.setFixedHeight(40)
-        self.cal_btn.setMinimumWidth(134)
+        self.cal_btn = M3Button("Calibrate C", variant="outlined")
+        self.cal_btn.setFixedHeight(38)
+        self.cal_btn.setMinimumWidth(116)
         self.cal_btn.clicked.connect(self._calibrate_center)
 
-        self.halo_btn = LiquidGlassButton("Halo", icon_name="halo", accent="cyan", radius=18.0, checkable=True)
-        self.halo_btn.setFixedHeight(40)
-        self.halo_btn.setMinimumWidth(94)
+        self.halo_btn = M3Button("Halo", variant="tonal", active_variant="filled", checkable=True)
+        self.halo_btn.setFixedHeight(38)
+        self.halo_btn.setMinimumWidth(74)
         self.halo_btn.toggled.connect(self._on_halo_toggled)
+
+        self.voice_btn = M3Button("Voice", variant="tonal", active_variant="filled", icon_name="mic", checkable=True)
+        self.voice_btn.setFixedHeight(38)
+        self.voice_btn.setMinimumWidth(92)
+        self.voice_btn.setToolTip(f"Offline Voice Commands (V)\n{VOICE_COMMANDS_HINT}")
+        self.voice_btn.toggled.connect(self._on_voice_toggled)
 
         self.viewport.dock_layout.addWidget(self.track_btn)
         self.viewport.dock_layout.addWidget(self.mouse_btn)
         self.viewport.dock_layout.addWidget(self.cal_btn)
         self.viewport.dock_layout.addWidget(self.halo_btn)
+        self.viewport.dock_layout.addWidget(self.voice_btn)
 
         body.addWidget(self.viewport, stretch=1)
 
-        # Right: Responsive Liquid Glass Inspector Stack
-        self.inspector_container = QtWidgets.QWidget()
-        self.inspector_container.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
-        self.inspector_container.setFixedWidth(362)
-        inspector_col = QtWidgets.QVBoxLayout(self.inspector_container)
-        inspector_col.setContentsMargins(0, 0, 0, 0)
-        inspector_col.setSpacing(10)
+        # RIGHT: M3 Inspector Panel (`Surface Container Low`)
+        self.inspector_panel = M3SurfaceCard(radius=24.0, tone="low")
+        self.inspector_panel.setFixedWidth(388)
+        insp_lay = QtWidgets.QVBoxLayout(self.inspector_panel)
+        insp_lay.setContentsMargins(12, 11, 12, 9)
+        insp_lay.setSpacing(8)
 
-        # Card 1: Telemetry & Gaze Mini-Map (expands prominently in fullscreen/maximized!)
-        self.telemetry_card = LiquidGlassPanel(radius=22.0)
-        self.telemetry_card.setMinimumHeight(196)
-        self.telemetry_card.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
-        )
+        # Top Face Gaze | Hand Air M3 Segmented Button
+        self.mode_segment = M3SegmentedButton(["Face Gaze", "Hand Air"])
+        self.mode_segment.setFixedHeight(34)
+        self.mode_segment.currentIndexChanged.connect(self._on_control_mode_changed)
+        insp_lay.addWidget(self.mode_segment)
+
+        # CARD 1: LIVE TELEMETRY (expands prominently in fullscreen!)
+        self.telemetry_card = M3SurfaceCard(radius=18.0, tone="container")
+        self.telemetry_card.setMinimumHeight(168)
+        self.telemetry_card.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
         tc_lay = QtWidgets.QVBoxLayout(self.telemetry_card)
-        tc_lay.setContentsMargins(14, 11, 14, 12)
+        tc_lay.setContentsMargins(12, 10, 12, 11)
         tc_lay.setSpacing(9)
 
-        tel_header_row = QtWidgets.QHBoxLayout()
-        tel_header_row.setSpacing(8)
         self.lbl_tel_header = self._make_section_label("LIVE TELEMETRY")
-        tel_header_row.addWidget(self.lbl_tel_header)
-        tel_header_row.addStretch(1)
-        self.mode_segment = LiquidGlassSegmentedControl(["Face", "Hand"])
-        self.mode_segment.setFixedSize(136, 30)
-        self.mode_segment.currentIndexChanged.connect(self._on_control_mode_changed)
-        tel_header_row.addWidget(self.mode_segment)
-        tc_lay.addLayout(tel_header_row)
+        tc_lay.addWidget(self.lbl_tel_header)
 
         tiles_row = QtWidgets.QHBoxLayout()
         tiles_row.setSpacing(8)
-        self.tile_yaw = MetricTile("Yaw", "0.0°")
-        self.tile_pitch = MetricTile("Pitch", "0.0°")
-        self.tile_pos = MetricTile("Cursor", f"{self.engine.center_x}, {self.engine.center_y}")
+        self.tile_yaw = M3MetricTile("Yaw", "0.0°")
+        self.tile_pitch = M3MetricTile("Pitch", "0.0°")
+        self.tile_pos = M3MetricTile("Cursor", f"{self.engine.center_x}, {self.engine.center_y}")
         tiles_row.addWidget(self.tile_yaw, stretch=2)
         tiles_row.addWidget(self.tile_pitch, stretch=2)
         tiles_row.addWidget(self.tile_pos, stretch=3)
@@ -1051,17 +1229,15 @@ class AirControlWindow(QtWidgets.QWidget):
         self.minimap = GazeMiniMapWidget()
         tc_lay.addWidget(self.minimap, stretch=1)
 
-        inspector_col.addWidget(self.telemetry_card, stretch=1)
+        insp_lay.addWidget(self.telemetry_card, stretch=1)
 
-        # Card 2: Tuning Sliders (locked height so sliders never squish or overlap)
-        self.tuning_card = LiquidGlassPanel(radius=22.0)
-        self.tuning_card.setFixedHeight(216)
-        self.tuning_card.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
-        )
+        # CARD 2: SENSITIVITY & SMOOTHING (fixed height — zero squish)
+        self.tuning_card = M3SurfaceCard(radius=18.0, tone="container")
+        self.tuning_card.setFixedHeight(232)
+        self.tuning_card.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         tu_lay = QtWidgets.QVBoxLayout(self.tuning_card)
-        tu_lay.setContentsMargins(14, 11, 14, 11)
-        tu_lay.setSpacing(5)
+        tu_lay.setContentsMargins(12, 9, 12, 8)
+        tu_lay.setSpacing(2)
 
         self.lbl_tune_header = self._make_section_label("SENSITIVITY & SMOOTHING")
         tu_lay.addWidget(self.lbl_tune_header)
@@ -1071,72 +1247,94 @@ class AirControlWindow(QtWidgets.QWidget):
 
         self.yaw_slider = self._add_slider_row(tu_lay, "Yaw Span", 5, 45, 20, "°", self._on_yaw_changed)
         self.pitch_slider = self._add_slider_row(tu_lay, "Pitch Span", 4, 30, 10, "°", self._on_pitch_changed)
-        self.smooth_slider = self._add_slider_row(tu_lay, "Smoothing", 1, 25, 8, " fr", self._on_smooth_changed)
+        self.smooth_slider = self._add_slider_row(tu_lay, "1€ Smoothing", 1, 25, 8, " lvl", self._on_smooth_changed)
+        self.deadzone_slider = self._add_slider_row(tu_lay, "Deadzone", 0, 30, 10, " px", self._on_deadzone_changed)
+        self.deadzone_slider.setToolTip("Freezes tiny cursor jitter when holding still (0 px = off)")
         self.halo_slider = self._add_slider_row(tu_lay, "Cursor Halo", 24, 96, 44, " px", self._on_halo_radius_changed)
 
-        inspector_col.addWidget(self.tuning_card)
+        insp_lay.addWidget(self.tuning_card)
 
-        # Card 3: Camera, 4K Resolution & Overlays (locked height so dropdowns & toggles never overlap)
-        self.cam_card = LiquidGlassPanel(radius=22.0)
-        self.cam_card.setFixedHeight(268)
-        self.cam_card.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
-        )
+        # CARD 3: CAMERA & OVERLAYS (fixed height — zero overlap/clipping)
+        self.cam_card = M3SurfaceCard(radius=18.0, tone="container")
+        self.cam_card.setFixedHeight(262)
+        self.cam_card.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         cc_lay = QtWidgets.QVBoxLayout(self.cam_card)
-        cc_lay.setContentsMargins(14, 11, 14, 10)
-        cc_lay.setSpacing(6)
+        cc_lay.setContentsMargins(12, 8, 12, 8)
+        cc_lay.setSpacing(5)
 
+        cam_hdr_row = QtWidgets.QHBoxLayout()
+        cam_hdr_row.setSpacing(6)
         self.lbl_cam_header = self._make_section_label("CAMERA & OVERLAYS")
-        cc_lay.addWidget(self.lbl_cam_header)
+        cam_hdr_row.addWidget(self.lbl_cam_header)
+        cam_hdr_row.addStretch(1)
 
-        cam_row = QtWidgets.QHBoxLayout()
-        cam_row.setSpacing(8)
-        self.cam_combo = LiquidGlassComboBox()
-        self.cam_combo.setFixedHeight(31)
-        self._populate_cameras()
-        self.cam_combo.currentIndexChanged.connect(self._on_camera_selected)
-        cam_row.addWidget(self.cam_combo, stretch=1)
-
-        self.cam_refresh_btn = LiquidGlassButton("", icon_name="refresh", radius=14.0)
-        self.cam_refresh_btn.setFixedSize(31, 31)
+        self.cam_refresh_btn = M3Button("", variant="icon", icon_name="refresh")
+        self.cam_refresh_btn.setFixedSize(24, 24)
         self.cam_refresh_btn.setToolTip("Rescan webcams")
         self.cam_refresh_btn.clicked.connect(self._refresh_cameras)
-        cam_row.addWidget(self.cam_refresh_btn)
+        cam_hdr_row.addWidget(self.cam_refresh_btn)
 
-        self.reset_cal_btn = LiquidGlassButton("", icon_name="reset", radius=14.0)
-        self.reset_cal_btn.setFixedSize(31, 31)
+        self.reset_cal_btn = M3Button("", variant="icon", icon_name="reset")
+        self.reset_cal_btn.setFixedSize(24, 24)
         self.reset_cal_btn.setToolTip("Reset calibration offset")
         self.reset_cal_btn.clicked.connect(self._reset_calibration)
-        cam_row.addWidget(self.reset_cal_btn)
-        cc_lay.addLayout(cam_row)
+        cam_hdr_row.addWidget(self.reset_cal_btn)
+        cc_lay.addLayout(cam_hdr_row)
 
-        # 4K / Resolution Preset Dropdown
-        self.res_combo = LiquidGlassComboBox()
-        self.res_combo.setFixedHeight(31)
-        for label in RESOLUTION_PRESETS.keys():
-            self.res_combo.addItem(label, label)
-        default_res_idx = self.res_combo.findData(DEFAULT_RESOLUTION_PRESET)
-        if default_res_idx >= 0:
-            self.res_combo.setCurrentIndex(default_res_idx)
-        self.res_combo.currentIndexChanged.connect(self._on_resolution_selected)
-        cc_lay.addWidget(self.res_combo)
+        # Side-by-side M3 Outlined Dropdowns matching Figma (Camera | Resolution)
+        selectors_row = QtWidgets.QHBoxLayout()
+        selectors_row.setSpacing(8)
+
+        self.cam_dropdown = M3OutlinedDropdown("Camera")
+        self._populate_cameras()
+        self.cam_dropdown.currentIndexChanged.connect(self._on_camera_selected)
+        selectors_row.addWidget(self.cam_dropdown, stretch=4)
+
+        self.res_dropdown = M3OutlinedDropdown("Resolution")
+        if self._demo_mode:
+            demo_presets = [
+                "4K (3840×2160) 30fps",
+                "1440p (2560×1440) 30fps",
+                "1080p (1920×1080) 60fps",
+                "1080p (1920×1080) 30fps",
+                "720p (1280×720) 60fps",
+                "720p (1280×720) 30fps",
+                "Auto (Camera Default)",
+            ]
+            self._populate_resolution_presets(demo_presets, DEFAULT_RESOLUTION_PRESET)
+        else:
+            self.res_dropdown.combo.addItem("Detecting…", DEFAULT_RESOLUTION_PRESET)
+        self.res_dropdown.currentIndexChanged.connect(self._on_resolution_selected)
+        selectors_row.addWidget(self.res_dropdown, stretch=5)
+        cc_lay.addLayout(selectors_row)
+
+        # Swappable Face Tracking Engine Dropdown (auto-shows active ONNX hardware tag)
+        _, ort_tag = get_preferred_ort_providers()
+        self.backend_dropdown = M3OutlinedDropdown(f"Tracking Engine ({ort_tag})")
+        for bid, blabel in TRACKING_BACKENDS:
+            self.backend_dropdown.combo.addItem(blabel, bid)
+        default_be_idx = self.backend_dropdown.combo.findData(DEFAULT_BACKEND_ID)
+        if default_be_idx >= 0:
+            self.backend_dropdown.combo.setCurrentIndex(default_be_idx)
+        self.backend_dropdown.currentIndexChanged.connect(self._on_backend_selected)
+        cc_lay.addWidget(self.backend_dropdown)
 
         self._toggle_labels = []
         self.tog_cube = self._add_toggle_row(cc_lay, "3D Head Wireframe Cube", True, self._sync_overlays)
         self.tog_ray = self._add_toggle_row(cc_lay, "Gaze Direction Vector", True, self._sync_overlays)
-        self.tog_mesh = self._add_toggle_row(cc_lay, "Facial Landmark Overlay", True, self._sync_overlays)
+        self.tog_mesh = self._add_toggle_row(cc_lay, "3D Triangulated Face Mesh", True, self._sync_overlays)
         self.tog_mirror = self._add_toggle_row(cc_lay, "Mirror Camera Preview", False, self._sync_overlays)
 
-        self.hint_lbl = QtWidgets.QLabel("F7 Mouse  •  C Calibrate  •  F11 Fullscreen  •  Q Quit")
-        h_font = self.hint_lbl.font()
-        h_font.setPointSize(8)
-        self.hint_lbl.setFont(h_font)
+        insp_lay.addWidget(self.cam_card)
+
+        self.hint_lbl = QtWidgets.QLabel("F7 Mouse  ·  C Calibrate  ·  V Voice  ·  F11 Full  ·  Q Quit")
+        hf = self.hint_lbl.font()
+        hf.setPointSize(8)
+        self.hint_lbl.setFont(hf)
         self.hint_lbl.setAlignment(QtCore.Qt.AlignCenter)
-        cc_lay.addWidget(self.hint_lbl)
+        insp_lay.addWidget(self.hint_lbl)
 
-        inspector_col.addWidget(self.cam_card)
-
-        body.addWidget(self.inspector_container)
+        body.addWidget(self.inspector_panel)
         root.addLayout(body, stretch=1)
 
     def _make_section_label(self, text: str) -> QtWidgets.QLabel:
@@ -1144,24 +1342,24 @@ class AirControlWindow(QtWidgets.QWidget):
         f = lbl.font()
         f.setPointSize(8)
         f.setWeight(QtGui.QFont.Bold)
-        f.setLetterSpacing(QtGui.QFont.AbsoluteSpacing, 0.9)
+        f.setLetterSpacing(QtGui.QFont.AbsoluteSpacing, 0.8)
         lbl.setFont(f)
         return lbl
 
     def _add_slider_row(self, parent_layout, title: str, min_v: int, max_v: int, init_v: int, suffix: str, callback):
         wrapper = QtWidgets.QVBoxLayout()
-        wrapper.setSpacing(2)
+        wrapper.setSpacing(0)
 
         top = QtWidgets.QHBoxLayout()
         lbl = QtWidgets.QLabel(title)
         lf = lbl.font()
-        lf.setPointSize(9)
+        lf.setPointSize(8)
         lf.setWeight(QtGui.QFont.Medium)
         lbl.setFont(lf)
 
         val_lbl = QtWidgets.QLabel(f"{init_v}{suffix}")
         vf = val_lbl.font()
-        vf.setPointSize(9)
+        vf.setPointSize(8)
         vf.setWeight(QtGui.QFont.DemiBold)
         val_lbl.setFont(vf)
         val_lbl.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
@@ -1171,7 +1369,7 @@ class AirControlWindow(QtWidgets.QWidget):
         top.addWidget(val_lbl)
         wrapper.addLayout(top)
 
-        slider = LiquidGlassSlider(min_v, max_v, init_v, suffix)
+        slider = M3Slider(min_v, max_v, init_v, suffix)
         slider.valueChanged.connect(lambda v, vl=val_lbl, s=suffix: vl.setText(f"{v}{s}"))
         slider.valueChanged.connect(callback)
         wrapper.addWidget(slider)
@@ -1189,7 +1387,7 @@ class AirControlWindow(QtWidgets.QWidget):
         f.setWeight(QtGui.QFont.Medium)
         lbl.setFont(f)
 
-        toggle = LiquidGlassToggle(checked=checked, accent="mint")
+        toggle = M3Switch(checked=checked)
         toggle.toggled.connect(callback)
         row.addWidget(lbl)
         row.addStretch(1)
@@ -1199,70 +1397,35 @@ class AirControlWindow(QtWidgets.QWidget):
         return toggle
 
     def _populate_cameras(self):
-        self.cam_combo.blockSignals(True)
-        self.cam_combo.clear()
+        self.cam_dropdown.combo.blockSignals(True)
+        self.cam_dropdown.combo.clear()
         for idx in self._cameras:
-            self.cam_combo.addItem(f"Camera {idx}", idx)
+            self.cam_dropdown.combo.addItem(f"Camera {idx}", idx)
         default_cam = 1 if 1 in self._cameras else self._cameras[0]
-        pos = self.cam_combo.findData(default_cam)
+        pos = self.cam_dropdown.combo.findData(default_cam)
         if pos >= 0:
-            self.cam_combo.setCurrentIndex(pos)
-        self.cam_combo.blockSignals(False)
+            self.cam_dropdown.combo.setCurrentIndex(pos)
+        self.cam_dropdown.combo.blockSignals(False)
 
     def _apply_text_theme(self):
         p = self._palette
-        tp = f"rgba({p.text_primary.red()},{p.text_primary.green()},{p.text_primary.blue()},{p.text_primary.alpha()})"
-        ts = f"rgba({p.text_secondary.red()},{p.text_secondary.green()},{p.text_secondary.blue()},{p.text_secondary.alpha()})"
-        tm = f"rgba({p.text_muted.red()},{p.text_muted.green()},{p.text_muted.blue()},{p.text_muted.alpha()})"
+        fg = f"rgb({p.on_surface.red()},{p.on_surface.green()},{p.on_surface.blue()})"
+        fgv = f"rgb({p.on_surface_variant.red()},{p.on_surface_variant.green()},{p.on_surface_variant.blue()})"
 
-        self.title_lbl.setStyleSheet(f"color: {tp}; background: transparent;")
-        self.subtitle_lbl.setStyleSheet(f"color: {ts}; background: transparent;")
+        self.title_lbl.setStyleSheet(f"color: {fg}; background: transparent;")
+        self.subtitle_lbl.setStyleSheet(f"color: {fgv}; background: transparent;")
         for sec in (self.lbl_tel_header, self.lbl_tune_header, self.lbl_cam_header):
-            sec.setStyleSheet(f"color: {tm}; background: transparent;")
+            sec.setStyleSheet(f"color: {fgv}; background: transparent;")
         for lbl in self._slider_labels + self._toggle_labels:
-            lbl.setStyleSheet(f"color: {tp}; background: transparent;")
+            lbl.setStyleSheet(f"color: {fg}; background: transparent;")
         for val in self._slider_values:
-            val.setStyleSheet(f"color: {ts}; background: transparent;")
-        self.hint_lbl.setStyleSheet(f"color: {tm}; background: transparent; padding-top: 2px;")
+            val.setStyleSheet(f"color: {fgv}; background: transparent;")
+        self.hint_lbl.setStyleSheet(f"color: {fgv}; background: transparent;")
 
-        combo_bg = "rgba(255,255,255,24)" if self._is_dark else "rgba(255,255,255,142)"
-        combo_border = "rgba(255,255,255,78)" if self._is_dark else "rgba(255,255,255,220)"
-        popup_bg = "#121B2E" if self._is_dark else "#EDF4FF"
-        combo_style = f"""
-            QComboBox {{
-                background: {combo_bg};
-                color: {tp};
-                border: 1px solid {combo_border};
-                border-radius: 13px;
-                padding: 4px 28px 4px 12px;
-                font-size: 9pt;
-                font-weight: 600;
-            }}
-            QComboBox::drop-down {{
-                subcontrol-origin: padding;
-                subcontrol-position: top right;
-                width: 26px;
-                border: none;
-            }}
-            QComboBox::down-arrow {{
-                image: none;
-                border: none;
-                width: 0px;
-                height: 0px;
-            }}
-            QComboBox QAbstractItemView {{
-                background: {popup_bg};
-                color: {tp};
-                border: 1px solid {combo_border};
-                border-radius: 10px;
-                selection-background-color: #0A84FF;
-                selection-color: white;
-                padding: 4px;
-            }}
-        """
-        self.cam_combo.setStyleSheet(combo_style)
-        self.res_combo.setStyleSheet(combo_style)
-        self.theme_btn.set_icon_name("sun" if self._is_dark else "moon")
+        self.cam_dropdown.apply_palette(p)
+        self.res_dropdown.apply_palette(p)
+        self.backend_dropdown.apply_palette(p)
+        self.theme_btn.setText("Dark M3" if self._is_dark else "Light M3")
 
     # --- Actions & Callbacks ---
     def _toggle_theme(self):
@@ -1270,29 +1433,26 @@ class AirControlWindow(QtWidgets.QWidget):
         self._palette = DARK_PALETTE if self._is_dark else LIGHT_PALETTE
         self._apply_dwm_backdrop()
         self._apply_text_theme()
-        self.viewport.show_toast(
-            "Dark Liquid Glass" if self._is_dark else "Light Liquid Glass", 1400
-        )
+        self.viewport.show_toast("Dark M3 (Blue DT)" if self._is_dark else "Light M3 (Blue LT)", 1400)
         self.update()
 
-    def _toggle_maximize(self):
-        if self.isMaximized():
+    def _toggle_fullscreen(self):
+        if self.isFullScreen():
             self.showNormal()
         else:
-            self.showMaximized()
+            self.showFullScreen()
 
     def _start_tracking(self):
         if self.engine.isRunning():
             return
-        cam_idx = self.cam_combo.currentData()
+        cam_idx = self.cam_dropdown.combo.currentData()
         if cam_idx is not None:
             self.engine.set_camera_index(int(cam_idx))
-        preset = self.res_combo.currentData()
+        preset = self.res_dropdown.combo.currentData()
         if preset:
             self.engine.set_resolution_preset(preset)
-        self.status_badge.set_status("Starting…", "amber")
+        self.status_chip.set_status("Starting…", "amber")
         self.track_btn.setText("Pause")
-        self.track_btn.set_icon_name("pause")
         self.engine.start()
 
     def _toggle_tracking(self):
@@ -1300,13 +1460,12 @@ class AirControlWindow(QtWidgets.QWidget):
             self.mouse_btn.setChecked(False)
             self.engine.stop_tracking()
             self.track_btn.setText("Start")
-            self.track_btn.set_icon_name("play")
             self.viewport.set_empty_state(
                 "Tracking Paused",
-                "Press Start to resume 4K webcam head tracking.",
+                "Press Start to resume 4K webcam Face & Hand tracking.",
                 "Resume Camera",
             )
-            self.status_badge.set_status("Paused", "amber")
+            self.status_chip.set_status("Paused", "amber")
         else:
             self._start_tracking()
 
@@ -1317,8 +1476,7 @@ class AirControlWindow(QtWidgets.QWidget):
         self.engine.set_mouse_control(checked)
         self.cursor_overlay.set_mouse_active(checked)
         self.viewport.show_toast(
-            "Mouse Control Enabled (F7)" if checked else "Mouse Control Paused (F7)",
-            1600,
+            "Mouse Control Enabled (F7)" if checked else "Mouse Control Paused (F7)", 1600
         )
 
     def _on_failsafe_triggered(self):
@@ -1341,15 +1499,19 @@ class AirControlWindow(QtWidgets.QWidget):
         mode = "hand" if idx == 1 else "face"
         self.engine.set_control_mode(mode)
         if mode == "hand":
+            self.subtitle_lbl.setText("Hand Air • Pinch Click & Drag")
             self.tile_yaw._title = "Hand X"
             self.tile_pitch._title = "Hand Y"
-            self.viewport.show_toast("Hand Mode • Thumb+Index Left, Thumb+Middle Right", 2200)
+            self.viewport.show_toast("Hand Mode • Thumb+Index Drag, Thumb+Middle Right", 2200)
         else:
+            self.subtitle_lbl.setText("Face Gaze • Wink Click")
             self.tile_yaw._title = "Yaw"
             self.tile_pitch._title = "Pitch"
             self.viewport.show_toast("Face Mode • Left/Right Wink to Click", 1800)
         self.tile_yaw.update()
         self.tile_pitch.update()
+        if self._demo_mode:
+            self._load_demo_scene(mode)
 
     def _calibrate_center(self):
         off_y, off_p = self.engine.calibrate()
@@ -1364,10 +1526,62 @@ class AirControlWindow(QtWidgets.QWidget):
             self.cursor_overlay.set_radius(self.halo_slider.value())
             self.cursor_overlay.set_mouse_active(self.mouse_btn.isChecked())
             self.cursor_overlay.start()
-            self.viewport.show_toast("Liquid Glass Cursor Halo On", 1500)
+            self.viewport.show_toast("Cursor Halo On", 1500)
         else:
             self.cursor_overlay.stop()
             self.viewport.show_toast("Cursor Halo Off", 1300)
+
+    def _on_voice_toggled(self, checked: bool):
+        if checked:
+            if self._demo_mode:
+                self.viewport.set_voice_state(True, level=0.45, last_cmd="left click")
+                self.viewport.show_toast("Voice Control Active (Demo)", 1500)
+                return
+            ok, msg = self.voice_engine.is_available()
+            if not ok:
+                self.voice_btn.blockSignals(True)
+                self.voice_btn.setChecked(False)
+                self.voice_btn.blockSignals(False)
+                self.viewport.set_voice_state(False)
+                self.viewport.show_toast(msg, 3000)
+                return
+            self.viewport.set_voice_state(True, level=0.0, last_cmd="")
+            self.viewport.show_toast('Voice On • Say "click", "right click", "scroll down"...', 2400)
+            if not self.voice_engine.isRunning():
+                self.voice_engine.start()
+        else:
+            if self.voice_engine.isRunning():
+                self.voice_engine.stop_listening()
+            self.viewport.set_voice_state(False)
+            self.viewport.show_toast("Voice Control Off", 1300)
+
+    def _on_voice_status(self, state: str, message: str):
+        if state == "listening":
+            self.viewport.set_voice_state(True)
+        elif state == "error":
+            self.voice_btn.blockSignals(True)
+            self.voice_btn.setChecked(False)
+            self.voice_btn.blockSignals(False)
+            self.viewport.set_voice_state(False)
+            self.viewport.show_toast(message, 3200)
+        elif state == "stopped":
+            self.viewport.set_voice_state(False)
+
+    def _on_voice_level(self, level: float):
+        if self.voice_btn.isChecked():
+            self.viewport.set_voice_state(True, level=level)
+
+    def _on_voice_command(self, action_id: str, label: str, phrase: str):
+        self.viewport.set_voice_state(True, last_cmd=phrase, last_action=action_id)
+        self.viewport.show_toast(f'Voice: {label} ("{phrase}")', 1200)
+        if action_id == "calibrate":
+            self._calibrate_center()
+        elif action_id == "mouse_on":
+            self.mouse_btn.setChecked(True)
+        elif action_id == "mouse_off":
+            self.mouse_btn.setChecked(False)
+        else:
+            self.engine.trigger_voice_action(action_id)
 
     def _on_view_mode_changed(self, idx: int):
         self.viewport.set_view_mode(idx)
@@ -1381,6 +1595,9 @@ class AirControlWindow(QtWidgets.QWidget):
     def _on_smooth_changed(self, val: int):
         self.engine.set_filter_length(val)
 
+    def _on_deadzone_changed(self, val: int):
+        self.engine.set_deadzone_px(val)
+
     def _on_halo_radius_changed(self, val: int):
         self.cursor_overlay.set_radius(val)
 
@@ -1392,19 +1609,58 @@ class AirControlWindow(QtWidgets.QWidget):
             mirror=self.tog_mirror.isChecked(),
         )
 
+    @staticmethod
+    def _short_resolution_label(label: str) -> str:
+        return (
+            label.replace(" (3840×2160)", "")
+            .replace(" (2560×1440)", "")
+            .replace(" (1920×1080)", "")
+            .replace(" (1280×720)", "")
+            .replace(" (640×480)", "")
+            .replace(" (Camera Default)", "")
+        )
+
+    def _populate_resolution_presets(self, presets: list, active_preset: str):
+        self.res_dropdown.combo.blockSignals(True)
+        self.res_dropdown.combo.clear()
+        for label in presets:
+            self.res_dropdown.combo.addItem(self._short_resolution_label(label), label)
+        idx = self.res_dropdown.combo.findData(active_preset)
+        if idx >= 0:
+            self.res_dropdown.combo.setCurrentIndex(idx)
+        elif self.res_dropdown.combo.count() > 0:
+            self.res_dropdown.combo.setCurrentIndex(0)
+        self.res_dropdown.combo.blockSignals(False)
+
+    def _on_supported_presets_ready(self, cam_idx: int, presets: list, active_preset: str):
+        self._populate_resolution_presets(presets, active_preset)
+        non_auto = [p for p in presets if "Auto" not in p]
+        short_active = self._short_resolution_label(active_preset)
+        self.viewport.show_toast(
+            f"Camera {cam_idx}: {len(non_auto)} mode(s) detected • Active: {short_active}", 2000
+        )
+
     def _on_camera_selected(self, idx: int):
-        cam_idx = self.cam_combo.currentData()
+        cam_idx = self.cam_dropdown.combo.currentData()
         if cam_idx is not None:
             self.engine.set_camera_index(int(cam_idx))
-            self.viewport.show_toast(f"Switched to Camera {cam_idx}", 1500)
+            self.viewport.show_toast(f"Switched to Camera {cam_idx} — probing modes…", 1600)
 
     def _on_resolution_selected(self, idx: int):
-        preset = self.res_combo.currentData()
+        preset = self.res_dropdown.combo.currentData()
         if preset:
             self.engine.set_resolution_preset(preset)
-            self.viewport.show_toast(f"Capture Mode: {preset}", 1700)
+            self.viewport.show_toast(f"Capture Mode: {self._short_resolution_label(preset)}", 1700)
+
+    def _on_backend_selected(self, idx: int):
+        bid = self.backend_dropdown.combo.currentData()
+        label = self.backend_dropdown.combo.currentText()
+        if bid:
+            self.engine.set_tracking_backend(bid)
+            self.viewport.show_toast(f"Engine: {label} (Press C to center)", 1900)
 
     def _refresh_cameras(self):
+        self.engine.clear_presets_cache()
         found = probe_cameras(4) or [0]
         self._cameras = found
         self._populate_cameras()
@@ -1412,33 +1668,47 @@ class AirControlWindow(QtWidgets.QWidget):
 
     def _on_status_changed(self, state: str, message: str):
         if state == "running":
-            self.status_badge.set_status("Live • Searching", "cyan")
+            self.status_chip.set_status("Live • Searching", "cyan")
             self.track_btn.setText("Pause")
-            self.track_btn.set_icon_name("pause")
         elif state == "hand_error":
-            self.status_badge.set_status("Hand Model Error", "coral")
+            self.status_chip.set_status("Hand Model Error", "coral")
             self.viewport.show_toast(message, 2800)
+        elif state == "backend_error":
+            self.viewport.show_toast(message, 3200)
         elif state == "error":
-            self.status_badge.set_status("Camera Error", "coral")
+            self.status_chip.set_status("Camera Error", "coral")
             self.track_btn.setText("Start")
-            self.track_btn.set_icon_name("play")
             self.viewport.set_empty_state("Webcam Unavailable", message, "Retry Camera")
         else:
-            self.status_badge.set_status("Paused", "amber")
+            self.status_chip.set_status("Paused", "amber")
 
     def _on_frame_ready(self, cam_rgb: np.ndarray, mesh_rgb: np.ndarray, tel: dict):
         fps = tel.get("fps", 0.0)
         cam_idx = tel.get("camera_index", 0)
-        fw = tel.get("frame_w", 0)
-        fh = tel.get("frame_h", 0)
+        fw, fh = tel.get("frame_w", 0), tel.get("frame_h", 0)
         mode = tel.get("mode", "face")
         face_ok = tel.get("face_detected", False)
         hand_ok = tel.get("hand_detected", False)
         mouse_on = self.mouse_btn.isChecked()
 
-        mode_tag = "MOUSE ACTIVE" if mouse_on else ("HAND" if mode == "hand" else "TRACKING")
-        res_tag = f"{fw}×{fh}" if fw > 0 else "LIVE"
-        hud = f"CAM {cam_idx}  •  {res_tag}  •  {fps:.0f} FPS  •  {mode_tag}"
+        if mouse_on:
+            if tel.get("click_frozen"):
+                mode_tag = "CLICK HOLD"
+            elif tel.get("cursor_locked"):
+                mode_tag = "STILL LOCK"
+            else:
+                mode_tag = "MOUSE ON"
+        else:
+            mode_tag = "HAND" if mode == "hand" else "TRACKING"
+        res_tag = "4K" if fw >= 3800 else ("1440p" if fw >= 2500 else (f"{fw}×{fh}" if fw > 0 else "LIVE"))
+        be_tag = ""
+        if mode == "face":
+            bt = tel.get("backend_tag", "")
+            bp = tel.get("backend_provider", "CPU")
+            bms = tel.get("backend_ms", 0.0)
+            if bt:
+                be_tag = f" • {bt} {bp} {bms:.0f}ms"
+        hud = f"CAM {cam_idx} • {res_tag} • {fps:.0f} FPS{be_tag} • {mode_tag}"
         self.viewport.set_wink_status(
             left_blink=tel.get("left_blink", 0.0),
             right_blink=tel.get("right_blink", 0.0),
@@ -1460,134 +1730,151 @@ class AirControlWindow(QtWidgets.QWidget):
 
         if mode == "hand":
             if hand_ok:
-                badge_col = "mint" if mouse_on else "blue"
-                self.status_badge.set_status(f"Hand Locked • {fps:.0f} FPS", badge_col)
+                self.status_chip.set_status(f"Hand Locked • {fps:.0f} FPS", "mint" if mouse_on else "blue")
                 self.tile_yaw.set_value(f"{tel['norm_x'] * 100:.0f}%")
                 self.tile_pitch.set_value(f"{tel['norm_y'] * 100:.0f}%")
                 self.tile_pos.set_value(f"{tel['screen_x']}, {tel['screen_y']}")
                 self.minimap.update_gaze(
-                    tel["norm_x"],
-                    tel["norm_y"],
-                    True,
-                    screen_x=tel["screen_x"],
-                    screen_y=tel["screen_y"],
-                    monitor_w=tel["monitor_w"],
-                    monitor_h=tel["monitor_h"],
-                    yaw=tel["yaw"],
-                    pitch=tel["pitch"],
+                    tel["norm_x"], tel["norm_y"], True,
+                    screen_x=tel["screen_x"], screen_y=tel["screen_y"],
+                    monitor_w=tel["monitor_w"], monitor_h=tel["monitor_h"],
+                    yaw=tel["yaw"], pitch=tel["pitch"],
                 )
             else:
-                self.status_badge.set_status(f"Searching Hand • {fps:.0f} FPS", "amber")
-                self.minimap.update_gaze(
-                    0.5,
-                    0.5,
-                    False,
-                    screen_x=tel["screen_x"],
-                    screen_y=tel["screen_y"],
-                    monitor_w=tel["monitor_w"],
-                    monitor_h=tel["monitor_h"],
-                    yaw=0.0,
-                    pitch=0.0,
-                )
+                self.status_chip.set_status(f"Searching Hand • {fps:.0f} FPS", "amber")
+                self.minimap.update_gaze(0.5, 0.5, False, monitor_w=tel["monitor_w"], monitor_h=tel["monitor_h"])
         elif face_ok:
-            badge_col = "mint" if mouse_on else "blue"
-            self.status_badge.set_status(f"Face Locked • {fps:.0f} FPS", badge_col)
+            self.status_chip.set_status(f"Face Locked • {fps:.0f} FPS", "mint" if mouse_on else "blue")
             self.tile_yaw.set_value(f"{tel['yaw']:+.1f}°")
             self.tile_pitch.set_value(f"{tel['pitch']:+.1f}°")
             self.tile_pos.set_value(f"{tel['screen_x']}, {tel['screen_y']}")
             self.minimap.update_gaze(
-                tel["norm_x"],
-                tel["norm_y"],
-                True,
-                screen_x=tel["screen_x"],
-                screen_y=tel["screen_y"],
-                monitor_w=tel["monitor_w"],
-                monitor_h=tel["monitor_h"],
-                yaw=tel["yaw"],
-                pitch=tel["pitch"],
+                tel["norm_x"], tel["norm_y"], True,
+                screen_x=tel["screen_x"], screen_y=tel["screen_y"],
+                monitor_w=tel["monitor_w"], monitor_h=tel["monitor_h"],
+                yaw=tel["yaw"], pitch=tel["pitch"],
             )
         else:
-            self.status_badge.set_status(f"Searching • {fps:.0f} FPS", "amber")
-            self.minimap.update_gaze(
-                0.5,
-                0.5,
-                False,
-                screen_x=tel["screen_x"],
-                screen_y=tel["screen_y"],
-                monitor_w=tel["monitor_w"],
-                monitor_h=tel["monitor_h"],
-                yaw=0.0,
-                pitch=0.0,
-            )
+            self.status_chip.set_status(f"Searching • {fps:.0f} FPS", "amber")
+            self.minimap.update_gaze(0.5, 0.5, False, monitor_w=tel["monitor_w"], monitor_h=tel["monitor_h"])
 
-    def _load_demo_scene(self):
+    def _load_demo_scene(self, mode: str = "face"):
         h, w = 540, 960
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
         bg = np.zeros((h, w, 3), dtype=np.float32)
-        bg[:, :, 0] = 16 + 22 * (1 - yy / h) + 32 * np.exp(-(((xx - w * 0.5) / 260) ** 2 + ((yy - h * 0.45) / 210) ** 2))
-        bg[:, :, 1] = 24 + 30 * (1 - yy / h) + 52 * np.exp(-(((xx - w * 0.5) / 260) ** 2 + ((yy - h * 0.45) / 210) ** 2))
-        bg[:, :, 2] = 44 + 46 * (1 - yy / h) + 92 * np.exp(-(((xx - w * 0.5) / 260) ** 2 + ((yy - h * 0.45) / 210) ** 2))
+        bg[:, :, 0] = 14 + 18 * (1 - yy / h) + 32 * np.exp(-(((xx - w * 0.5) / 270) ** 2 + ((yy - h * 0.45) / 215) ** 2))
+        bg[:, :, 1] = 20 + 26 * (1 - yy / h) + 50 * np.exp(-(((xx - w * 0.5) / 270) ** 2 + ((yy - h * 0.45) / 215) ** 2))
+        bg[:, :, 2] = 38 + 42 * (1 - yy / h) + 92 * np.exp(-(((xx - w * 0.5) / 270) ** 2 + ((yy - h * 0.45) / 215) ** 2))
         cam = np.clip(bg, 0, 255).astype(np.uint8)
-        mesh = np.full((h, w, 3), (14, 20, 34), dtype=np.uint8)
+        mesh = np.full((h, w, 3), (14, 19, 32), dtype=np.uint8)
 
-        cx, cy = w // 2, int(h * 0.47)
-        for k in range(42):
-            ang = 2 * math.pi * k / 42.0
-            px = int(cx + math.cos(ang) * 96)
-            py = int(cy + math.sin(ang) * 124)
-            cv2.circle(cam, (px, py), 2, (215, 244, 255), -1, cv2.LINE_AA)
-            cv2.circle(mesh, (px, py), 2, (175, 225, 255), -1, cv2.LINE_AA)
-
-        for gx in range(-70, 75, 18):
-            for gy in range(-88, 92, 18):
-                if (gx / 88.0) ** 2 + (gy / 114.0) ** 2 < 0.88:
-                    cv2.circle(mesh, (cx + gx, cy + gy), 1, (90, 175, 255), -1, cv2.LINE_AA)
-
-        front = [(cx - 108, cy - 128), (cx + 108, cy - 128), (cx + 108, cy + 128), (cx - 108, cy + 128)]
-        back = [(cx - 82, cy - 106), (cx + 134, cy - 106), (cx + 134, cy + 150), (cx - 82, cy + 150)]
-        for i in range(4):
-            cv2.line(cam, front[i], front[(i + 1) % 4], (90, 200, 250), 2, cv2.LINE_AA)
-            cv2.line(cam, back[i], back[(i + 1) % 4], (70, 155, 235), 2, cv2.LINE_AA)
-            cv2.line(cam, front[i], back[i], (90, 200, 250), 2, cv2.LINE_AA)
-            cv2.line(mesh, front[i], front[(i + 1) % 4], (120, 195, 255), 1, cv2.LINE_AA)
-            cv2.line(mesh, back[i], back[(i + 1) % 4], (90, 155, 235), 1, cv2.LINE_AA)
-            cv2.line(mesh, front[i], back[i], (120, 195, 255), 1, cv2.LINE_AA)
-
-        ray_end = (cx + 118, cy - 42)
-        cv2.line(cam, (cx, cy), ray_end, (72, 245, 196), 3, cv2.LINE_AA)
-        cv2.circle(cam, ray_end, 6, (235, 255, 250), -1, cv2.LINE_AA)
-        cv2.line(mesh, (cx, cy), ray_end, (72, 245, 196), 3, cv2.LINE_AA)
-
+        cx, cy = w // 2, int(h * 0.48)
         self.mouse_btn.blockSignals(True)
         self.mouse_btn.setChecked(True)
         self.mouse_btn.blockSignals(False)
 
-        self.viewport.set_frames(cam, mesh, "CAM 0  •  3840×2160  •  30 FPS  •  MOUSE ACTIVE")
-        self.status_badge.set_status("Face Locked • 30 FPS", "mint")
-        self.tile_yaw.set_value("+6.4°")
-        self.tile_pitch.set_value("+2.8°")
-        self.tile_pos.set_value("2284, 518")
+        if mode == "hand":
+            pts = [
+                (cx, cy + 122),
+                (cx - 46, cy + 88), (cx - 72, cy + 44), (cx - 56, cy - 2), (cx - 24, cy - 22),
+                (cx - 34, cy + 28), (cx - 32, cy - 24), (cx - 26, cy - 46), (cx - 22, cy - 24),
+                (cx - 4, cy + 22), (cx - 2, cy - 50), (cx + 2, cy - 92), (cx + 6, cy - 126),
+                (cx + 26, cy + 32), (cx + 38, cy - 34), (cx + 46, cy - 72), (cx + 52, cy - 102),
+                (cx + 52, cy + 50), (cx + 72, cy + 2), (cx + 84, cy - 28), (cx + 94, cy - 52),
+            ]
+            conns = [
+                (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
+                (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), (15, 16),
+                (13, 17), (17, 18), (18, 19), (19, 20), (0, 17),
+            ]
+            for a, b in conns:
+                cv2.line(cam, pts[a], pts[b], (90, 200, 250), 2, cv2.LINE_AA)
+                cv2.line(mesh, pts[a], pts[b], (110, 195, 255), 2, cv2.LINE_AA)
+            for idx, pt in enumerate(pts):
+                r = 6 if idx in (4, 8, 12) else 3
+                c = (255, 255, 255) if idx in (4, 8, 12) else (140, 220, 255)
+                cv2.circle(cam, pt, r, c, -1, cv2.LINE_AA)
+                cv2.circle(mesh, pt, r, c, -1, cv2.LINE_AA)
+            cv2.line(cam, pts[4], pts[8], (48, 209, 88), 4, cv2.LINE_AA)
+            cv2.line(cam, pts[4], pts[12], (192, 132, 252), 2, cv2.LINE_AA)
+            palm = (cx + 4, cy + 55)
+            cv2.circle(cam, palm, 14, (48, 209, 88), 3, cv2.LINE_AA)
+            cv2.circle(cam, palm, 4, (235, 255, 250), -1, cv2.LINE_AA)
+
+            self.viewport.set_wink_status(
+                0.0, 0.0, True, mode="hand", hand_detected=True,
+                index_pinch=0.82, middle_pinch=0.26, pinch_threshold=0.66, left_drag_active=True,
+            )
+            self.viewport.set_frames(cam, mesh, "CAM 0  •  3840×2160  •  30 FPS  •  MOUSE ACTIVE")
+            self.status_chip.set_status("Hand Locked • 30 FPS", "mint")
+            self.tile_yaw._title = "Hand X"
+            self.tile_pitch._title = "Hand Y"
+            self.tile_yaw.set_value("66%")
+            self.tile_pitch.set_value("36%")
+            self.tile_pos.set_value("2284, 518")
+        else:
+            # Triangulated wireframe demo mesh + dual iris gaze arrows
+            rings = [
+                [(int(cx + math.cos(2 * math.pi * k / 24) * rx), int(cy + math.sin(2 * math.pi * k / 24) * ry)) for k in range(24)]
+                for rx, ry in ((96, 124), (66, 86), (34, 46))
+            ]
+            for r_idx, ring in enumerate(rings):
+                for k in range(24):
+                    p_a = ring[k]
+                    p_b = ring[(k + 1) % 24]
+                    col = (145, 222, 255) if r_idx == 0 else (76, 152, 232)
+                    cv2.line(cam, p_a, p_b, col, 1, cv2.LINE_AA)
+                    cv2.line(mesh, p_a, p_b, col, 1, cv2.LINE_AA)
+                    if r_idx + 1 < len(rings):
+                        cv2.line(cam, p_a, rings[r_idx + 1][k], (62, 134, 212), 1, cv2.LINE_AA)
+                        cv2.line(cam, p_a, rings[r_idx + 1][(k + 1) % 24], (52, 118, 196), 1, cv2.LINE_AA)
+                        cv2.line(mesh, p_a, rings[r_idx + 1][k], (62, 134, 212), 1, cv2.LINE_AA)
+                        cv2.line(mesh, p_a, rings[r_idx + 1][(k + 1) % 24], (52, 118, 196), 1, cv2.LINE_AA)
+            for ex in (cx - 34, cx + 34):
+                ey = cy - 22
+                cv2.circle(cam, (ex, ey), 9, (72, 245, 196), 1, cv2.LINE_AA)
+                cv2.circle(cam, (ex, ey), 3, (230, 255, 245), -1, cv2.LINE_AA)
+                cv2.arrowedLine(cam, (ex, ey), (ex + 32, ey - 10), (72, 245, 196), 2, cv2.LINE_AA, tipLength=0.28)
+            front = [(cx - 108, cy - 128), (cx + 108, cy - 128), (cx + 108, cy + 128), (cx - 108, cy + 128)]
+            back = [(cx - 82, cy - 106), (cx + 134, cy - 106), (cx + 134, cy + 150), (cx - 82, cy + 150)]
+            for i in range(4):
+                cv2.line(cam, front[i], front[(i + 1) % 4], (90, 200, 250), 2, cv2.LINE_AA)
+                cv2.line(cam, back[i], back[(i + 1) % 4], (70, 155, 235), 2, cv2.LINE_AA)
+                cv2.line(cam, front[i], back[i], (90, 200, 250), 2, cv2.LINE_AA)
+                cv2.line(mesh, front[i], front[(i + 1) % 4], (120, 195, 255), 1, cv2.LINE_AA)
+            ray_end = (cx + 118, cy - 42)
+            cv2.line(cam, (cx, cy), ray_end, (72, 245, 196), 3, cv2.LINE_AA)
+            cv2.circle(cam, ray_end, 6, (235, 255, 250), -1, cv2.LINE_AA)
+
+            self.viewport.set_wink_status(0.14, 0.68, True, face_detected=True, mode="face")
+            self.viewport.set_voice_state(True, level=0.58, last_cmd="right click", last_action="right_click")
+            self.viewport.set_voice_menu_open(True)
+            self.voice_btn.blockSignals(True)
+            self.voice_btn.setChecked(True)
+            self.voice_btn.blockSignals(False)
+            self.viewport.set_frames(cam, mesh, "CAM 0 • 4K • 30 FPS • IRIS+3D CPU 9ms • MOUSE ON")
+            self.status_chip.set_status("Face Locked • 30 FPS", "mint")
+            self.tile_yaw._title = "Yaw"
+            self.tile_pitch._title = "Pitch"
+            self.tile_yaw.set_value("+6.4°")
+            self.tile_pitch.set_value("+2.8°")
+            self.tile_pos.set_value("2284, 518")
+
         for gx, gy in ((0.48, 0.50), (0.52, 0.47), (0.57, 0.43), (0.62, 0.39), (0.66, 0.36)):
             self.minimap.update_gaze(
-                gx,
-                gy,
-                True,
-                screen_x=2284,
-                screen_y=518,
-                monitor_w=self.engine.monitor_width,
-                monitor_h=self.engine.monitor_height,
-                yaw=6.4,
-                pitch=2.8,
+                gx, gy, True,
+                screen_x=2284, screen_y=518,
+                monitor_w=self.engine.monitor_width, monitor_h=self.engine.monitor_height,
+                yaw=6.4, pitch=2.8,
             )
 
     def keyPressEvent(self, event):
         if event.key() == QtCore.Qt.Key_C:
             self._calibrate_center()
+        elif event.key() == QtCore.Qt.Key_V:
+            self.voice_btn.setChecked(not self.voice_btn.isChecked())
         elif event.key() == QtCore.Qt.Key_F11:
-            if self.isFullScreen():
-                self.showNormal()
-            else:
-                self.showFullScreen()
+            self._toggle_fullscreen()
         elif event.key() in (QtCore.Qt.Key_Q, QtCore.Qt.Key_Escape):
             if self.isFullScreen() and event.key() == QtCore.Qt.Key_Escape:
                 self.showNormal()
@@ -1600,26 +1887,19 @@ class AirControlWindow(QtWidgets.QWidget):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
 
-        # Clear to pure alpha=0 so Windows 11 native DWM Acrylic live blur-behind shines through
         painter.setCompositionMode(QtGui.QPainter.CompositionMode_Clear)
         painter.fillRect(self.rect(), QtCore.Qt.transparent)
         painter.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
 
-        # Whisper-light crystal liquid glaze over the live OS Acrylic glass
-        glaze = QtGui.QLinearGradient(0, 0, 0, self.height())
-        glaze.setColorAt(0.0, self._palette.window_glaze_top)
-        glaze.setColorAt(1.0, self._palette.window_glaze_bottom)
-        painter.fillRect(self.rect(), glaze)
+        # Material 3 Blue DT / Blue LT surface glaze over live Windows 11 DWM Acrylic
+        painter.fillRect(self.rect(), self._palette.surface)
 
-        # Delicate prismatic inner rim along the OS-rounded window perimeter
         rim_rect = QtCore.QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
-        rim_grad = QtGui.QLinearGradient(rim_rect.topLeft(), rim_rect.bottomRight())
-        rim_grad.setColorAt(0.0, self._palette.border_highlight)
-        rim_grad.setColorAt(0.5, self._palette.border_mid)
-        rim_grad.setColorAt(1.0, self._palette.border_caustic)
-        painter.setPen(QtGui.QPen(QtGui.QBrush(rim_grad), 1.25))
+        border = QtGui.QColor(self._palette.outline_variant)
+        border.setAlpha(175)
+        painter.setPen(QtGui.QPen(border, 1.1))
         painter.setBrush(QtCore.Qt.NoBrush)
-        radius = 0.0 if self.isMaximized() else 8.0
+        radius = 0.0 if (self.isMaximized() or self.isFullScreen()) else 8.0
         painter.drawRoundedRect(rim_rect, radius, radius)
 
     def closeEvent(self, event):
@@ -1629,6 +1909,8 @@ class AirControlWindow(QtWidgets.QWidget):
             except Exception:
                 pass
         self.cursor_overlay.stop()
+        if self.voice_engine.isRunning():
+            self.voice_engine.stop_listening()
         if self.engine.isRunning():
             self.engine.stop_tracking()
         event.accept()
@@ -1640,7 +1922,10 @@ def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("Air Control")
 
-    font = QtGui.QFont("Segoe UI Variable Text", 10)
+    # Prefer Roboto (matching Material 3 Figma kit), fallback cleanly to Segoe UI Variable
+    font = QtGui.QFont("Roboto", 10)
+    if not QtGui.QFontInfo(font).exactMatch():
+        font = QtGui.QFont("Segoe UI Variable Text", 10)
     if not QtGui.QFontInfo(font).exactMatch():
         font = QtGui.QFont("Segoe UI", 10)
     app.setFont(font)

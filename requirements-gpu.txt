@@ -1,0 +1,12 @@
+# Air Control — NVIDIA RTX GPU (CUDA / TensorRT) Requirements
+# Install with: pip install -r requirements-gpu.txt
+# Then run:     python download_models.py --rtx
+opencv-python>=4.9.0
+mediapipe>=0.10.20
+numpy>=1.26.0
+pyautogui>=0.9.54
+keyboard>=0.13.5
+PyQt5>=5.15.10
+onnxruntime-gpu>=1.19.0
+sounddevice>=0.5.0
+vosk>=0.3.45

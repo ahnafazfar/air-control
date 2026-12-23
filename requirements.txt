@@ -4,3 +4,6 @@ numpy
 pyautogui
 keyboard
 PyQt5
+onnxruntime
+sounddevice
+vosk

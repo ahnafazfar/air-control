@@ -16,3 +16,8 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Downloaded ONNX & offline Vosk voice models (fetched via download_models.py)
+models/
+*.onnx
+*.zip
